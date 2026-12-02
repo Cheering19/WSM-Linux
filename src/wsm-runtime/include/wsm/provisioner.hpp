@@ -54,7 +54,9 @@ private:
     bool step_install();
     bool step_wait_first_boot(bool resumed);
     std::string installed_marker() const;
+    std::string configured_marker() const;
     bool step_first_boot_setup();
+    bool first_sign_in();
     bool step_finish();
 
     bool make_payload(std::string& dir, std::string& err);

@@ -523,6 +523,11 @@ std::string Provisioner::installed_marker() const {
     return vm_dir_ + "/.wsml-macos-installed";
 }
 
+std::string Provisioner::configured_marker() const {
+    // Written once the Recovery pass has created the runtime's account and turned on remote login.
+    return vm_dir_ + "/.wsml-guest-configured";
+}
+
 bool Provisioner::step_wait_first_boot(bool resumed) {
     // macOS keeps writing small amounts (logs, Spotlight) even while idle at Setup Assistant, so
     // "settled" means under 256 MiB of growth in the last 4 minutes, not zero growth. Setup
@@ -739,7 +744,10 @@ bool Provisioner::click_blue_button() {
 
 bool Provisioner::step_first_boot_setup() {
     set(ProvState::FirstBoot, 93, "Setting up macOS for WSML", "Creating the runtime's account");
-    if (ssh_ok(30000)) { log("first-boot setup: already reachable"); return true; }
+    if (fs::exists(configured_marker())) {
+        log("first-boot setup: macOS was already set up for WSML; going straight to sign-in");
+        return first_sign_in();
+    }
     std::string dir, err;
     if (!make_payload(dir, err)) { fail(err); return false; }
 
@@ -771,14 +779,24 @@ bool Provisioner::step_first_boot_setup() {
     std::error_code ec;
     fs::remove_all(dir, ec);
     if (!ok) { fail(err); return false; }
+    std::ofstream(configured_marker()) << "account and remote login set up\n";
+    return first_sign_in();
+}
 
+bool Provisioner::first_sign_in() {
     set(ProvState::FirstBoot, 96, "Starting macOS", "First sign-in");
+    // WSML reaches the runtime over SSH on a forwarded localhost port, which needs the VM's
+    // (user-mode, host-only) network. Install and Recovery run with it off.
+    reims("set " + vm_ + " --network true");
     if (!restart_vm()) { fail("macOS didn't start after setup."); return false; }
     for (int t = 0; t < 20 * 60; t += 20) {
         if (ssh_ok(20000)) { log("first-boot setup: runtime reachable after " + std::to_string(t) + " s"); return true; }
         if (t >= 120) click_blue_button();
         sleep_ms(20000);
     }
+    // Let the next attempt redo the Recovery pass rather than skip it again.
+    std::error_code ec;
+    fs::remove(configured_marker(), ec);
     fail("macOS started, but WSML couldn't sign in to it.");
     return false;
 }
@@ -895,7 +913,8 @@ void Provisioner::run() {
         if (!step_install()) return;
         std::ofstream(installed_marker()) << "startosinstall launched\n";
     }
-    if (!step_wait_first_boot(resumed)) return;
+    // Once the Recovery pass has configured macOS, a restarted setup only needs to sign in.
+    if (!fs::exists(configured_marker()) && !step_wait_first_boot(resumed)) return;
     if (!step_first_boot_setup()) return;
     step_finish();
 }
