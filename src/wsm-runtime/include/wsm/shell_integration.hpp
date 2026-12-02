@@ -3,22 +3,27 @@
 
 namespace wsm::runtime {
 
-// Extracts the highest-resolution PNG chunk (ic10/ic09/ic08/ic07) from an Apple .icns file
-// and writes a valid Windows .ico file (PNG-in-ICO format supported since Windows Vista).
+// Extracts the highest-resolution PNG chunk from an Apple .icns file into a standalone .png file.
+bool extract_icns_png(const std::string& icns_path, const std::string& png_out_path);
+
+// Extracts the highest-resolution PNG chunk from an Apple .icns file into a PNG-in-ICO container.
 bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_out_path);
 
-// Adds an installed Mac app to the Start menu (top level) and the Desktop with its own icon and
-// taskbar identity. The shortcuts run wsmlaunch.exe <bundle_id>, which wakes the runtime if needed.
+// Creates an XDG .desktop launcher entry (~/.local/share/applications/wsml.app.<bundle_id>.desktop)
+// and installs its PNG icon in ~/.local/share/icons/hicolor/256x256/apps/ so the Mac app appears
+// in Omarchy / Hyprland app launchers (Super+Space) with its own Wayland StartupWMClass.
 bool create_app_start_menu_shortcut(const std::string& app_name,
                                     const std::string& bundle_id,
-                                    const std::string& ico_path,
-                                    std::string& out_lnk_path);
+                                    const std::string& icon_path,
+                                    std::string& out_desktop_path);
 
-// Registers HKCU\Software\Classes file associations for .dmg, .pkg, and .app
-// so double-clicking them in Windows Explorer invokes `wsm.exe open "%1"` (no admin required).
-// Removes the Start menu and Desktop shortcuts of an app.
-void remove_app_shortcuts(const std::string& app_name);
+void remove_app_shortcuts(const std::string& app_name_or_bundle_id);
 
-bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err);
+// Registers XDG MIME types and .desktop handlers for .dmg, .pkg, .mpkg, plus WSML Manager entry.
+bool register_linux_shell_associations(const std::string& launcher_exe_path, std::string& err);
+
+inline bool register_windows_shell_associations(const std::string& launcher_exe_path, std::string& err) {
+    return register_linux_shell_associations(launcher_exe_path, err);
+}
 
 } // namespace wsm::runtime

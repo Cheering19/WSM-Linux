@@ -1,21 +1,33 @@
 #include "wsm/qmp_unix.hpp"
 #include "wsm/paths.hpp"
 
-#include <winsock2.h>
-#include <afunix.h>
-#include <windows.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
-#include <mutex>
 #include <fstream>
+#include <mutex>
 #include <sstream>
-
-#pragma comment(lib, "ws2_32.lib")
+#include <thread>
 
 namespace wsm::core {
 
 namespace {
+
+void set_sock_timeout(int fd, uint32_t timeout_ms) {
+    struct timeval tv{};
+    tv.tv_sec = static_cast<time_t>(timeout_ms / 1000);
+    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000) * 1000);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+void sleep_ms(uint32_t ms) {
+    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
 
 class QmpUnixConn {
 public:
@@ -25,21 +37,12 @@ public:
     QmpUnixConn& operator=(const QmpUnixConn&) = delete;
 
     bool open(const std::string& socket_path, uint32_t timeout_ms) {
-        WSADATA wsa{};
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
-        wsa_started_ = true;
+        sock_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock_ < 0) return false;
 
-        sock_ = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (sock_ == INVALID_SOCKET) {
-            close();
-            return false;
-        }
+        set_sock_timeout(sock_, timeout_ms);
 
-        DWORD to = timeout_ms;
-        setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-        setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-
-        SOCKADDR_UN addr{};
+        struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         if (socket_path.size() >= sizeof(addr.sun_path)) {
             close();
@@ -47,13 +50,13 @@ public:
         }
         std::memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
 
-        if (connect(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (::connect(sock_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
             close();
             return false;
         }
 
         std::string line;
-        if (!read_line(line)) { // QMP greeting
+        if (!read_line(line)) {
             close();
             return false;
         }
@@ -67,9 +70,9 @@ public:
     }
 
     bool command(const std::string& json_cmd, std::string& response) {
-        if (sock_ == INVALID_SOCKET) return false;
+        if (sock_ < 0) return false;
         std::string payload = json_cmd + "\n";
-        if (send(sock_, payload.c_str(), static_cast<int>(payload.size()), 0) <= 0) return false;
+        if (::send(sock_, payload.c_str(), payload.size(), MSG_NOSIGNAL) <= 0) return false;
 
         std::string line;
         for (int i = 0; i < 16; ++i) {
@@ -83,13 +86,9 @@ public:
     }
 
     void close() {
-        if (sock_ != INVALID_SOCKET) {
-            closesocket(sock_);
-            sock_ = INVALID_SOCKET;
-        }
-        if (wsa_started_) {
-            WSACleanup();
-            wsa_started_ = false;
+        if (sock_ >= 0) {
+            ::close(sock_);
+            sock_ = -1;
         }
     }
 
@@ -97,7 +96,7 @@ private:
     bool read_line(std::string& line) {
         line.clear();
         char ch = 0;
-        while (recv(sock_, &ch, 1, 0) == 1) {
+        while (::recv(sock_, &ch, 1, 0) == 1) {
             if (ch == '\n') return true;
             if (ch != '\r') line.push_back(ch);
             if (line.size() > 65536) break;
@@ -105,9 +104,13 @@ private:
         return !line.empty();
     }
 
-    SOCKET sock_ = INVALID_SOCKET;
-    bool wsa_started_ = false;
+    int sock_ = -1;
 };
+
+int64_t qmp_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 } // namespace
 
@@ -176,11 +179,14 @@ std::string build_input_key_event_cmd(const std::vector<std::pair<std::string, b
 
 QmpUnixClient::QmpUnixClient(std::string socket_path) : socket_path_(std::move(socket_path)) {
     if (socket_path_.empty()) {
-        // WSM_QMP_SOCKET (dev aid): drive another VM, e.g. a test copy, with the same tools.
-        char env[MAX_PATH] = {};
-        DWORD n = GetEnvironmentVariableA("WSM_QMP_SOCKET", env, MAX_PATH);
-        socket_path_ = (n > 0 && n < MAX_PATH) ? std::string(env, n)
-                                               : resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock";
+        std::string ev = env_str("WSML_QMP_SOCKET");
+        if (ev.empty()) ev = env_str("WSM_QMP_SOCKET");
+        if (!ev.empty()) {
+            socket_path_ = std::move(ev);
+        } else {
+            std::string vm_dir = resolve_wsm_root() + "/runtime/reims-ctl/vms/wsm-default";
+            socket_path_ = resolve_reims_qmp_socket(vm_dir, "wsm-default");
+        }
     }
 }
 
@@ -193,7 +199,8 @@ bool QmpUnixClient::execute(const std::string& json_cmd, std::string& response, 
 bool QmpUnixClient::capture_screendump_ppm(const std::string& out_ppm_path, std::string& err) const {
     std::string escaped;
     for (char c : out_ppm_path) {
-        if (c == '\\') escaped += "/";
+        if (c == '\\') escaped += "\\\\";
+        else if (c == '"') escaped += "\\\"";
         else escaped.push_back(c);
     }
     std::string resp;
@@ -217,7 +224,7 @@ bool QmpUnixClient::send_mouse_click(int32_t abs_x_32k, int32_t abs_y_32k, const
     std::string down = "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"" + button + "\"}}]}}";
     std::string up   = "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"" + button + "\"}}]}}";
     execute(down, resp, 1500);
-    Sleep(40);
+    sleep_ms(40);
     return execute(up, resp, 1500);
 }
 
@@ -238,7 +245,7 @@ bool QmpUnixClient::send_key_combo(const std::vector<std::string>& qcodes, uint3
 
     std::string resp;
     if (!conn.command(build_input_key_event_cmd(down_ev), resp)) return false;
-    if (hold_ms > 0) Sleep(hold_ms);
+    sleep_ms(hold_ms);
     return conn.command(build_input_key_event_cmd(up_ev), resp);
 }
 
@@ -252,18 +259,14 @@ bool QmpUnixClient::type_ascii_text(const std::string& text, uint32_t hold_ms, u
         return conn.command(build_input_key_event_cmd({{qcode, down}}), resp);
     };
 
-    // Release any modifier left stuck by an earlier shortcut or failed typing attempt.
     if (!conn.command(build_input_key_event_cmd({
             {"shift", false}, {"shift_r", false},
             {"ctrl", false}, {"ctrl_r", false},
             {"meta_l", false}, {"meta_r", false}}), resp)) {
         return false;
     }
-    if (hold_ms > 0) Sleep(15);
+    if (hold_ms > 0) sleep_ms(15);
 
-    // Use explicit input-send-event down/up over one connection (rather than send-key's
-    // async hold-time timer) and pace below usb-kbd's 10 ms HID poll interval so its
-    // 16-entry queue never overflows and drops key-up / shift-up events under WHPX jitter.
     bool shift_held = false;
     for (char c : text) {
         QmpKeySpec spec{};
@@ -274,22 +277,22 @@ bool QmpUnixClient::type_ascii_text(const std::string& text, uint32_t hold_ms, u
                 return false;
             }
             shift_held = spec.shift;
-            if (hold_ms > 0) Sleep(hold_ms);
+            sleep_ms(hold_ms);
         }
         if (!send_single(spec.qcode, true)) {
             if (shift_held) send_single("shift", false);
             return false;
         }
-        if (hold_ms > 0) Sleep(hold_ms);
+        sleep_ms(hold_ms);
         if (!send_single(spec.qcode, false)) {
             if (shift_held) send_single("shift", false);
             return false;
         }
-        if (gap_ms > 0) Sleep(gap_ms);
+        sleep_ms(gap_ms);
     }
     if (shift_held) {
         if (!send_single("shift", false)) return false;
-        if (gap_ms > 0) Sleep(gap_ms);
+        sleep_ms(gap_ms);
     }
     return true;
 }
@@ -301,17 +304,16 @@ bool ppm_file_to_bmp_bytes(const std::string& ppm_path, std::vector<uint8_t>& ou
     std::string magic;
     int width = 0, height = 0, maxval = 0;
     f >> magic >> width >> height >> maxval;
-    if (magic != "P6" || width <= 0 || height <= 0 || width > 4096 || height > 4096 || maxval != 255) {
+    if (magic != "P6" || width <= 0 || height <= 0 || width > 8192 || height > 8192 || maxval != 255) {
         return false;
     }
-    f.get(); // consume single whitespace byte after maxval
+    f.get();
 
     size_t rgb_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
     std::vector<uint8_t> rgb(rgb_size);
     f.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb_size));
     if (!f) return false;
 
-    // Downsample 2x if > 1280px wide for snappy embedded UI streaming over localhost
     int out_w = (width > 1280) ? width / 2 : width;
     int out_h = (width > 1280) ? height / 2 : height;
     int step = (width > 1280) ? 2 : 1;
@@ -328,7 +330,7 @@ bool ppm_file_to_bmp_bytes(const std::string& ppm_path, std::vector<uint8_t>& ou
     uint32_t hdr_sz = 40;
     std::memcpy(&out_bmp[14], &hdr_sz, 4);
     int32_t bw = out_w;
-    int32_t bh = -out_h; // top-down BMP
+    int32_t bh = -out_h;
     std::memcpy(&out_bmp[18], &bw, 4);
     std::memcpy(&out_bmp[22], &bh, 4);
     uint16_t planes = 1, bpp = 24;
@@ -341,28 +343,18 @@ bool ppm_file_to_bmp_bytes(const std::string& ppm_path, std::vector<uint8_t>& ou
         const uint8_t* src_row = &rgb[static_cast<size_t>(y * step) * width * 3u];
         for (int x = 0; x < out_w; ++x) {
             const uint8_t* px = src_row + static_cast<size_t>(x * step) * 3u;
-            dst[x * 3 + 0] = px[2]; // B
-            dst[x * 3 + 1] = px[1]; // G
-            dst[x * 3 + 2] = px[0]; // R
+            dst[x * 3 + 0] = px[2];
+            dst[x * 3 + 1] = px[1];
+            dst[x * 3 + 2] = px[0];
         }
     }
     return true;
 }
 
-
 // ---------------------------------------------------------------- QmpSession
 
-namespace {
-int64_t qmp_now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-std::once_flag g_wsa_once;
-}
-
 QmpSession::QmpSession(std::string own_socket, std::string fallback_socket)
-    : own_(std::move(own_socket)), fallback_(std::move(fallback_socket)), mu_(new std::mutex) {
-    std::call_once(g_wsa_once, [] { WSADATA w{}; WSAStartup(MAKEWORD(2, 2), &w); });
-}
+    : own_(std::move(own_socket)), fallback_(std::move(fallback_socket)), mu_(new std::mutex) {}
 
 QmpSession::~QmpSession() {
     close();
@@ -371,8 +363,8 @@ QmpSession::~QmpSession() {
 
 void QmpSession::close() {
     std::lock_guard<std::mutex> lk(*static_cast<std::mutex*>(mu_));
-    if (sock_ != ~static_cast<uintptr_t>(0)) closesocket(static_cast<SOCKET>(sock_));
-    sock_ = ~static_cast<uintptr_t>(0);
+    if (sock_ >= 0) ::close(sock_);
+    sock_ = -1;
     buf_.clear();
 }
 
@@ -386,7 +378,7 @@ bool QmpSession::read_line_locked(std::string& line) {
             return true;
         }
         char tmp[8192];
-        int n = recv(static_cast<SOCKET>(sock_), tmp, sizeof(tmp), 0);
+        ssize_t n = ::recv(sock_, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
         buf_.append(tmp, static_cast<size_t>(n));
         if (buf_.size() > (1u << 20)) return false;
@@ -394,35 +386,33 @@ bool QmpSession::read_line_locked(std::string& line) {
 }
 
 bool QmpSession::connect_locked(uint32_t timeout_ms) {
-    if (sock_ != ~static_cast<uintptr_t>(0)) return true;
+    if (sock_ >= 0) return true;
     if (own_.empty() || qmp_now_ms() < retry_after_ms_) return false;
-    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) return false;
-    SOCKADDR_UN addr{};
+    int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return false;
+    struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    if (own_.size() >= sizeof(addr.sun_path)) { closesocket(s); return false; }
+    if (own_.size() >= sizeof(addr.sun_path)) { ::close(s); return false; }
     std::memcpy(addr.sun_path, own_.c_str(), own_.size() + 1);
-    DWORD to = timeout_ms;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        closesocket(s);
-        retry_after_ms_ = qmp_now_ms() + 2000;   // not there (older runtime profile, or stopped)
+    set_sock_timeout(s, timeout_ms);
+    if (::connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(s);
+        retry_after_ms_ = qmp_now_ms() + 2000;
         return false;
     }
-    sock_ = static_cast<uintptr_t>(s);
+    sock_ = s;
     buf_.clear();
     std::string line;
     const char* caps = "{\"execute\":\"qmp_capabilities\"}\n";
-    if (!read_line_locked(line) || send(s, caps, static_cast<int>(std::strlen(caps)), 0) <= 0) {
-        closesocket(s); sock_ = ~static_cast<uintptr_t>(0); return false;
+    if (!read_line_locked(line) || ::send(s, caps, std::strlen(caps), MSG_NOSIGNAL) <= 0) {
+        ::close(s); sock_ = -1; return false;
     }
     while (read_line_locked(line)) {
         if (line.find("\"return\"") != std::string::npos) return true;
         if (line.find("\"error\"") != std::string::npos) break;
     }
-    closesocket(s);
-    sock_ = ~static_cast<uintptr_t>(0);
+    ::close(s);
+    sock_ = -1;
     return false;
 }
 
@@ -431,21 +421,18 @@ bool QmpSession::execute(const std::string& json_cmd, std::string& response, uin
         std::lock_guard<std::mutex> lk(*static_cast<std::mutex*>(mu_));
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!connect_locked(timeout_ms)) break;
-            DWORD to = timeout_ms;
-            setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+            set_sock_timeout(sock_, timeout_ms);
             std::string payload = json_cmd + "\n";
-            bool sent = send(static_cast<SOCKET>(sock_), payload.c_str(), static_cast<int>(payload.size()), 0) > 0;
+            bool sent = ::send(sock_, payload.c_str(), payload.size(), MSG_NOSIGNAL) > 0;
             std::string line;
-            // Skip asynchronous events ({"event": ...}) until this command's reply.
             while (sent && read_line_locked(line)) {
                 if (line.find("\"return\"") != std::string::npos || line.find("\"error\"") != std::string::npos) {
                     response = line;
                     return line.find("\"return\"") != std::string::npos;
                 }
             }
-            // Dropped (QEMU restarted, paused too long, timeout): reconnect once.
-            closesocket(static_cast<SOCKET>(sock_));
-            sock_ = ~static_cast<uintptr_t>(0);
+            ::close(sock_);
+            sock_ = -1;
             buf_.clear();
         }
     }
@@ -454,7 +441,11 @@ bool QmpSession::execute(const std::string& json_cmd, std::string& response, uin
 
 bool QmpSession::capture_screendump_ppm(const std::string& out_ppm_path, std::string& err) {
     std::string escaped;
-    for (char c : out_ppm_path) escaped.push_back(c == '\\' ? '/' : c);
+    for (char c : out_ppm_path) {
+        if (c == '\\') escaped += "\\\\";
+        else if (c == '"') escaped += "\\\"";
+        else escaped.push_back(c);
+    }
     std::string resp;
     if (!execute("{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"" + escaped +
                  "\",\"device\":\"gfx\",\"head\":0,\"format\":\"ppm\"}}", resp, 5000)) {

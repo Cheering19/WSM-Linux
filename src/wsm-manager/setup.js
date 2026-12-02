@@ -65,11 +65,11 @@ const VIEWS = {
         <span class="orbit two"><i></i></span>
         <img src="/ui/wsm.png" alt="" />
       </div>
-      <h2>Mac apps, at home on Windows</h2>
-      <p class="lede">WSM quietly adds a macOS runtime to this PC. Install a Mac app once and it opens like any Windows app.</p>
+      <h2>Mac apps, at home on Linux</h2>
+      <p class="lede">WSML quietly adds a GPU-accelerated macOS runtime to this Linux machine. Install a Mac app once and it opens like a native Wayland app.</p>
       <div class="features">
-        <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
-        <div class="feature"><div class="fi">${ICON.start}</div><b>Start and taskbar</b><span>Desktop icons, Start entries, pin to the taskbar.</span></div>
+        <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on Hyprland &amp; Wayland, never a full Mac desktop.</span></div>
+        <div class="feature"><div class="fi">${ICON.start}</div><b>App launcher &amp; MIME</b><span>Launcher entries, app icons, and .dmg / .pkg double-click.</span></div>
         <div class="feature"><div class="fi">${ICON.moon}</div><b>Rests when idle</b><span>Sleeps when you're done, wakes in seconds.</span></div>
       </div>`;
     foot(["Get started", () => go("runtime"), true]);
@@ -94,29 +94,29 @@ const VIEWS = {
     const e = S.env || {};
     const reuse = e.reuse_installer;
     const lowSpace = !!(e.free_bytes && e.free_bytes < (e.disk_needed_bytes || 40e9));
-    const whpxUnavailable = e.whpx_ready === false;
+    const kvmUnavailable = e.kvm_ready === false || e.whpx_ready === false;
     pane.innerHTML = `
       <h2>Ready when you are</h2>
       <p class="lede">${reuse
-        ? "Everything needed is already on this PC, so nothing will be downloaded."
+        ? "Everything needed is already cached on this machine, so nothing will be downloaded."
         : "The runtime is downloaded directly from Apple."}</p>
       <dl class="facts">
         <div class="fact"><dt>Runtime</dt><dd>${e.macos_name || "macOS Tahoe"}</dd></div>
         <div class="fact"><dt>Download</dt><dd>${reuse ? "Nothing" : gb(e.download_bytes || 0)}</dd></div>
-        <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "F:"}</dd></div>
+        <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "~/.local/share/wsml"}</dd></div>
         <div class="fact"><dt>Free space</dt><dd>${e.free_bytes ? gb(e.free_bytes) : "—"}</dd></div>
       </dl>
-      <p class="lede">Takes about ${e.minutes || 45} minutes. Keep using your PC meanwhile; keep it plugged in and awake.</p>
+      <p class="lede">Takes about ${e.minutes || 35} minutes. Keep using your machine meanwhile; keep it plugged in and awake.</p>
       <p class="fine">By selecting Install you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
-        WSM downloads macOS directly from Apple and never redistributes it.</p>`;
-    if (whpxUnavailable) {
+        WSML downloads macOS directly from Apple and never redistributes it.</p>`;
+    if (kvmUnavailable) {
       const warning = document.createElement("div"); warning.className = "err";
-      warning.textContent = "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
+      warning.textContent = "Linux KVM (/dev/kvm) or /dev/udmabuf is not accessible. Ensure AMD-V / Intel VT-x is enabled in BIOS/UEFI and your user belongs to the 'kvm' group (run `wsml doctor` for details).";
       pane.appendChild(warning);
     }
-    foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace || whpxUnavailable],
-         ...(whpxUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
+    foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace || kvmUnavailable],
+         ...(kvmUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
          ["Back", () => go("runtime")]);
   },
 
@@ -150,14 +150,14 @@ const VIEWS = {
         <span class="burst">${bits}</span>
       </div>
       <h2>You're all set</h2>
-      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSM, and it installs with an icon on your Desktop.</p>`;
-    foot(["Open WSM", () => (location.href = "/"), true]);
+      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSML, and it installs into your Linux app launcher.</p>`;
+    foot(["Open WSML", () => (location.href = "/"), true]);
   },
 };
 
 // The checklist the ring walks through; "at" is the overall percent where each phase starts.
 const PHASES = [
-  { name: "Preparing this PC", at: 0 },
+  { name: "Preparing this machine", at: 0 },
   { name: "Getting macOS", at: 8 },
   { name: "Installing macOS", at: 30 },
   { name: "First start", at: 75 },
@@ -177,6 +177,8 @@ async function startInstall() {
 // Counts the number up smoothly instead of jumping.
 function animatePercent(to) {
   const el = document.getElementById("pct"); if (!el) return;
+  // poll() calls this every 2 s; an unchanged value must not start another 900 ms frame loop.
+  if (to === S.shown && el.textContent === to + "%") return;
   const from = S.shown;
   const t0 = performance.now(), dur = reduceMotion ? 0 : 900;
   const step = (t) => {

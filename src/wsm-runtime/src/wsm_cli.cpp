@@ -1,36 +1,136 @@
-#include "wsm/host_probe.hpp"
-#include "wsm/vm_manager.hpp"
-#include "wsm/qmp_unix.hpp"
-#include "wsm/compositor.hpp"
-#include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
-#include "wsm/shell_integration.hpp"
+#include "wsm/compositor.hpp"
+#include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
+#include "wsm/qmp_unix.hpp"
+#include "wsm/runtime_host.hpp"
+#include "wsm/services.hpp"
+#include "wsm/shell_integration.hpp"
+#include "wsm/uninstaller.hpp"
+#include "wsm/vm_manager.hpp"
 
-#include <windows.h>
-#include <tlhelp32.h>
-#include <shlobj.h>
+#include <arpa/inet.h>
+#include <sstream>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
-static void print_usage() {
-    std::cout << "WSM — Windows Subsystem for macOS (CLI v0.1.0)\n"
-              << "Usage:\n"
-              << "  wsm doctor              Probe WHPX, Vulkan/GPU, storage, and host readiness\n"
-              << "  wsm vm-cmd              Print the configured QEMU WHPX + reims-vgpu command\n"
-              << "  wsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
-              << "  wsm apps                List registered macOS applications\n"
-              << "  wsm import <path>       Import a macOS .app/.dmg/.pkg and create Start Menu shortcut\n"
-              << "  wsm open <path>         Handle double-clicked .dmg/.pkg/.app from Windows Explorer\n"
-              << "  wsm launch <bundle_id>  Auto-start WSM runtime and launch a registered macOS app\n"
-              << "  wsm register-shell      Register .dmg, .pkg, .app double-click handlers in Windows\n"
-              << "  wsm bench               Measure real DirectComposition full-frame & dirty-rect latency\n"
-              << "  wsm compositor-verify   Verify hardware DirectComposition rootless surface\n"
-              << "  wsm audio-verify        Verify WASAPI low-latency audio endpoint\n";
+namespace fs = std::filesystem;
+
+namespace {
+
+void sleep_ms(int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
+
+int connect_wsmld() {
+    int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (s < 0) return -1;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(17421);
+    ::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        ::close(s);
+        return -1;
+    }
+    return s;
+}
+
+bool ensure_wsmld() {
+    int s = connect_wsmld();
+    if (s >= 0) { ::close(s); return true; }
+    std::string appimage = wsm::core::env_str("APPIMAGE");
+    bool use_appimage = (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0);
+    std::string daemon_bin = use_appimage ? appimage : wsm::core::resolve_internal_bin("wsmld");
+    if (::access(daemon_bin.c_str(), X_OK) != 0) return false;
+
+    pid_t p1 = ::fork();
+    if (p1 == 0) {
+        ::setsid();
+        pid_t p2 = ::fork();
+        if (p2 == 0) {
+            int dn = ::open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                ::dup2(dn, STDIN_FILENO);
+                ::dup2(dn, STDOUT_FILENO);
+                ::dup2(dn, STDERR_FILENO);
+                ::close(dn);
+            }
+            if (use_appimage) {
+                ::unsetenv("APPDIR");
+                ::unsetenv("WSML_BUNDLE_ROOT");
+                ::unsetenv("ARGV0");
+                ::unsetenv("OWD");
+                ::execl(daemon_bin.c_str(), daemon_bin.c_str(), "--daemon", static_cast<char*>(nullptr));
+            } else {
+                ::execl(daemon_bin.c_str(), daemon_bin.c_str(), static_cast<char*>(nullptr));
+            }
+            ::_exit(127);
+        }
+        ::_exit(0);
+    } else if (p1 > 0) {
+        int st = 0;
+        ::waitpid(p1, &st, 0);
+    }
+
+    for (int i = 0; i < 80; ++i) {
+        sleep_ms(100);
+        s = connect_wsmld();
+        if (s >= 0) { ::close(s); return true; }
+    }
+    return false;
+}
+
+std::string http_post_daemon(const std::string& path, const std::string& body) {
+    int s = connect_wsmld();
+    if (s < 0) return {};
+    struct timeval tv{60, 0};
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    (void)::send(s, req.data(), req.size(), MSG_NOSIGNAL);
+    std::string resp;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::recv(s, buf, sizeof(buf), 0)) > 0) resp.append(buf, static_cast<size_t>(n));
+    ::close(s);
+    auto p = resp.find("\r\n\r\n");
+    return p == std::string::npos ? resp : resp.substr(p + 4);
+}
+
+void print_usage() {
+    std::cout << "WSML — Subsystem for macOS on Linux (CLI v0.3.0)\n"
+              << "Usage:\n"
+              << "  wsml doctor              Probe Linux KVM, udmabuf, Vulkan/GPU, Wayland/Hyprland, and storage\n"
+              << "  wsml vm-cmd              Print the configured QEMU KVM + reims-vgpu + PipeWire command\n"
+              << "  wsml inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
+              << "  wsml apps                List registered macOS applications\n"
+              << "  wsml import <path>       Import a macOS .app/.dmg/.pkg and create Linux .desktop launcher\n"
+              << "  wsml open <path>         Install or open a .dmg/.pkg/.zip/.app package\n"
+              << "  wsml launch <bundle_id>  Auto-start WSML daemon/runtime and launch a registered macOS app\n"
+              << "  wsml register-shell      Register .dmg, .pkg, .mpkg MIME types & WSML .desktop entries\n"
+              << "  wsml relink-shortcuts    Rebuild XDG .desktop shortcuts and icons for all installed apps\n"
+              << "  wsml bench               Measure Wayland + Vulkan full-frame & dirty-rect presentation latency\n"
+              << "  wsml compositor-verify   Verify Wayland + Vulkan hardware rootless surface on discrete GPU\n"
+              << "  wsml audio-verify        Verify PipeWire low-latency float32 audio endpoint\n"
+              << "  wsml uninstall --dry-run List exactly what removing macOS support would delete and keep\n"
+              << "                           (the removal itself runs from Settings in the WSML app)\n";
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -39,48 +139,61 @@ int main(int argc, char** argv) {
     }
 
     std::string cmd = argv[1];
-
-    if (cmd == "snap-manager" && argc >= 3) {
-        // Dev aid: captures the WSM Manager window (including WebView2 content) to a BMP.
-        HWND h = FindWindowW(L"WsmNativeManagerWindow", nullptr);
-        if (!h) { std::cerr << "WSM window not found\n"; return 1; }
-        ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); Sleep(500);
-        RECT r{}; GetWindowRect(h, &r);
-        int w = r.right - r.left, hh = r.bottom - r.top;
-        HDC screen = GetDC(nullptr), mem = CreateCompatibleDC(screen);
-        HBITMAP bmp = CreateCompatibleBitmap(screen, w, hh);
-        SelectObject(mem, bmp);
-        BitBlt(mem, 0, 0, w, hh, screen, r.left, r.top, SRCCOPY);
-        BITMAPINFOHEADER bi{sizeof(bi), w, -hh, 1, 24, BI_RGB};
-        int stride = ((w * 3 + 3) & ~3);
-        std::vector<char> px(static_cast<size_t>(stride) * hh);
-        GetDIBits(mem, bmp, 0, hh, px.data(), reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS);
-        BITMAPFILEHEADER fh{0x4D42, static_cast<DWORD>(sizeof(fh) + sizeof(bi) + px.size()), 0, 0, sizeof(fh) + sizeof(bi)};
-        std::ofstream f(argv[2], std::ios::binary);
-        f.write(reinterpret_cast<char*>(&fh), sizeof(fh)); f.write(reinterpret_cast<char*>(&bi), sizeof(bi)); f.write(px.data(), px.size());
-        DeleteObject(bmp); DeleteDC(mem); ReleaseDC(nullptr, screen);
-        std::cout << w << "x" << hh << "\n";
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+        print_usage();
         return 0;
     }
+    if (cmd == "uninstall") {
+        // Read-only preview. Removal has to stop the daemon's runtime first, so it lives in the app.
+        if (argc < 3 || std::string(argv[2]) != "--dry-run") {
+            std::cerr << "Removing macOS support runs from the WSML app: Settings > Remove macOS support.\n"
+                         "Use 'wsml uninstall --dry-run' to preview what it removes.\n";
+            return 2;
+        }
+        wsm::runtime::UninstallOptions opts;
+        for (int i = 3; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--keep-installer") opts.remove_installer = false;
+            if (a == "--remove-shared-folder") opts.remove_shared_folder = true;
+        }
+        auto env = wsm::runtime::UninstallEnv::current();
+        auto plan = wsm::runtime::plan_uninstall(env, opts);
+        auto gb = [](uint64_t b) { std::ostringstream o; o.setf(std::ios::fixed); o.precision(1); o << b / 1073741824.0 << " GB"; return o.str(); };
+        std::cout << "Storage location: " << plan.root << (plan.source_checkout ? "  (source checkout: build outputs are kept)" : "") << "\n";
+        if (!plan.error.empty()) { std::cout << plan.error << "\n"; return 1; }
+        std::cout << "\nWould remove (" << gb(plan.total_bytes) << "):\n";
+        for (const auto& it : plan.items)
+            if (it.selected) std::cout << "  - " << it.label << "\n      " << it.path << "  [" << gb(it.bytes) << "]\n";
+        bool any_opt = false;
+        for (const auto& it : plan.items) if (!it.selected) {
+            if (!any_opt) { std::cout << "\nKept by your options:\n"; any_opt = true; }
+            std::cout << "  - " << it.label << "\n      " << it.path << "  [" << gb(it.bytes) << "]\n";
+        }
+        if (!plan.kept.empty()) {
+            std::cout << "\nLeft in place:\n";
+            for (const auto& k : plan.kept) std::cout << "  - " << k << "\n";
+        }
+        return 0;
+    }
+    const std::string root = wsm::core::resolve_wsm_root();
+    const std::string vm_dir = root + "/runtime/reims-ctl/vms/wsm-default";
+    const std::string qmp_sock = wsm::core::resolve_reims_qmp_socket(vm_dir, "wsm-default");
 
     if (cmd == "qmp" && argc >= 3) {
-        // Dev aid: sends each argument as one raw QMP command on the runtime's socket.
-        wsm::core::QmpUnixClient qmp;
+        wsm::core::QmpUnixClient qmp(qmp_sock);
         int rc = 0;
         for (int i = 2; i < argc; ++i) {
             std::string resp;
             bool ok = qmp.execute(argv[i], resp, 5000);
             std::cout << resp << "\n";
             if (!ok) rc = 1;
-            Sleep(60);
+            sleep_ms(60);
         }
         return rc;
     }
 
     if (cmd == "qmp-reset-hold" && argc >= 4) {
-        // Resets the runtime and keeps a key combination pressed through firmware start, e.g.
-        // "meta_l+r" for OpenCore's Recovery hotkey. Usage: wsm qmp-reset-hold <combo> <seconds>
-        wsm::core::QmpUnixClient qmp;
+        wsm::core::QmpUnixClient qmp(qmp_sock);
         std::string resp;
         std::string keys;
         std::string combo = argv[2];
@@ -93,9 +206,10 @@ int main(int argc, char** argv) {
             start = plus + 1;
         }
         qmp.execute("{\"execute\":\"system_reset\"}", resp);
-        DWORD until = GetTickCount() + static_cast<DWORD>(atof(argv[3]) * 1000);
+        auto until = std::chrono::steady_clock::now() +
+                     std::chrono::milliseconds(static_cast<int64_t>(std::atof(argv[3]) * 1000.0));
         int sent = 0;
-        while (GetTickCount() < until) {
+        while (std::chrono::steady_clock::now() < until) {
             qmp.execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[" + keys + "],\"hold-time\":250}}", resp, 1500);
             ++sent;
         }
@@ -104,69 +218,34 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "relink-shortcuts") {
-        // Re-creates every installed app's Start menu and Desktop shortcuts (used after upgrades).
-        wsm::runtime::AppRegistry reg;
+        wsm::runtime::AppRegistry reg(root + "/runtime/config/apps.json");
         reg.load();
         for (const auto& a : reg.list()) {
+            wsm::runtime::remove_app_shortcuts(a.id);
             wsm::runtime::remove_app_shortcuts(a.name);
-            std::string ico = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + a.id + ".ico";
-            if (!std::filesystem::exists(ico) && !a.icon_path.empty()) wsm::runtime::convert_icns_to_ico(a.icon_path, ico);
-            std::string lnk;
-            bool ok = wsm::runtime::create_app_start_menu_shortcut(a.name, a.id, ico, lnk);
-            std::cout << (ok ? "linked  " : "FAILED  ") << a.name << "  " << lnk << "\n";
-        }
-        std::error_code ec;
-        PWSTR p = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p))) {
-            std::filesystem::path old = std::filesystem::path(p) / L"WSM Apps";
-            if (std::filesystem::is_empty(old, ec)) std::filesystem::remove(old, ec);
-        }
-        CoTaskMemFree(p);
-        return 0;
-    }
-
-    if (cmd == "hide-runtime-windows") {
-        // The macOS runtime must never be visible to the user: hide any window owned by QEMU.
-        std::vector<DWORD> pids;
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
-        if (snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe)) {
-            do { if (_wcsicmp(pe.szExeFile, L"qemu-system-x86_64.exe") == 0) pids.push_back(pe.th32ProcessID); }
-            while (Process32NextW(snap, &pe));
-        }
-        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
-        struct Ctx { std::vector<DWORD>* pids; int n; } ctx{&pids, 0};
-        EnumWindows([](HWND h, LPARAM l) -> BOOL {
-            auto* c = reinterpret_cast<Ctx*>(l);
-            DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
-            // Hiding the window stalls reims-vgpu's presenter (no swapchain -> the guest display stops).
-            // Instead keep it shown but off-screen, out of the taskbar and Alt+Tab, and click-through.
-            for (DWORD p : *c->pids) if (p == pid) {
-                wchar_t cls[64]{}; GetClassNameW(h, cls, 64);
-                if (wcscmp(cls, L"IME") == 0 || wcscmp(cls, L"MSCTFIME UI") == 0) continue;
-                LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                ex = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) & ~WS_EX_APPWINDOW;
-                SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
-                RECT r{}; GetWindowRect(h, &r);
-                SetWindowPos(h, HWND_BOTTOM, -32000, -32000, r.right - r.left, r.bottom - r.top,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-                c->n++;
+            std::string png = root + "/runtime/apps/icons/" + a.id + ".png";
+            std::string ico = root + "/runtime/apps/icons/" + a.id + ".ico";
+            if (!fs::exists(png) && !a.icon_path.empty()) {
+                wsm::runtime::extract_icns_png(a.icon_path, png);
             }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
-        std::cout << "Hidden " << ctx.n << " runtime window(s) across " << pids.size() << " runtime process(es).\n";
+            std::string icon = fs::exists(png) ? png : ico;
+            std::string desktop_path;
+            bool ok = wsm::runtime::create_app_start_menu_shortcut(a.name, a.id, icon, desktop_path);
+            std::cout << (ok ? "linked  " : "FAILED  ") << a.name << "  " << desktop_path << "\n";
+        }
         return 0;
     }
 
     if (cmd == "doctor") {
-        auto report = wsm::core::probe_host_system(wsm::core::resolve_wsm_root() + "");
+        auto report = wsm::core::probe_host_system(root);
         std::cout << wsm::core::host_report_to_json(report) << "\n";
-        return (report.whpx.partition_create_verified && report.primary_gpu.vulkan_supported) ? 0 : 1;
+        return (report.kvm.partition_create_verified && report.primary_gpu.vulkan_supported) ? 0 : 1;
     }
 
     if (cmd == "vm-cmd") {
         wsm::core::VmManager vm;
         wsm::core::VmConfig cfg;
+        wsm::core::compute_recommended_guest_resources(cfg.vcpus, cfg.ram_mb);
         std::cout << vm.build_qemu_command(cfg) << "\n";
         return 0;
     }
@@ -189,14 +268,14 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "apps") {
-        wsm::runtime::AppRegistry reg;
+        wsm::runtime::AppRegistry reg(root + "/runtime/config/apps.json");
         reg.load();
         std::cout << reg.to_json();
         return 0;
     }
 
     if (cmd == "import" && argc >= 3) {
-        wsm::runtime::AppRegistry reg;
+        wsm::runtime::AppRegistry reg(root + "/runtime/config/apps.json");
         reg.load();
         wsm::runtime::AppBundleInfo info;
         std::string err;
@@ -204,48 +283,70 @@ int main(int argc, char** argv) {
             std::cerr << "Import failed: " << err << "\n";
             return 1;
         }
-        std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
+        std::string png_out = root + "/runtime/apps/icons/" + info.id + ".png";
+        std::string ico_out = root + "/runtime/apps/icons/" + info.id + ".ico";
         if (!info.icon_path.empty()) {
+            wsm::runtime::extract_icns_png(info.icon_path, png_out);
             wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
         }
-        std::string lnk_path;
-        wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk_path);
+        std::string desktop_path;
+        wsm::runtime::create_app_start_menu_shortcut(info.name, info.id,
+                                                     fs::exists(png_out) ? png_out : ico_out, desktop_path);
         std::cout << "Imported: " << info.name << " (" << info.id << ") ["
                   << wsm::runtime::arch_to_string(info.arch) << "]\n"
-                  << "Start Menu: " << lnk_path << "\n";
+                  << "Desktop Entry: " << desktop_path << "\n";
         return 0;
     }
 
-    if (cmd == "open" && argc >= 3) {
-        // Double-click handler for .dmg / .pkg / .app from Windows Explorer
-        wsm::runtime::AppRegistry reg;
+    if ((cmd == "open" || cmd == "install") && argc >= 3) {
+        std::string target = argv[2];
+        std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
+        if (::access(launcher.c_str(), X_OK) == 0 && fs::exists(root + "/runtime/config/runtime-ready.json")) {
+            ::execl(launcher.c_str(), launcher.c_str(), "--install", target.c_str(), static_cast<char*>(nullptr));
+        }
+        wsm::runtime::AppRegistry reg(root + "/runtime/config/apps.json");
         reg.load();
         wsm::runtime::AppBundleInfo info;
         std::string err;
-        if (!reg.register_app(argv[2], info, err)) {
+        if (!reg.register_app(target, info, err)) {
             std::cerr << "Open failed: " << err << "\n";
             return 1;
         }
-        std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-        if (!info.icon_path.empty()) wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
-        std::string lnk;
-        wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
+        std::string png_out = root + "/runtime/apps/icons/" + info.id + ".png";
+        if (!info.icon_path.empty()) wsm::runtime::extract_icns_png(info.icon_path, png_out);
+        std::string desktop_path;
+        wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, png_out, desktop_path);
         std::cout << "Registered & ready to launch: " << info.name << " (" << info.id << ")\n";
+        return 0;
+    }
+
+    if (cmd == "launch" && argc >= 3) {
+        if (!ensure_wsmld()) {
+            std::cerr << "Failed to start wsmld daemon.\n";
+            return 1;
+        }
+        std::string r = http_post_daemon("/api/apps/launch", argv[2]);
+        if (r.empty() || r.find("\"ok\":false") != std::string::npos) {
+            std::cerr << "Launch failed: " << (r.empty() ? "no response from wsmld" : r) << "\n";
+            return 1;
+        }
+        std::cout << r << "\n";
         return 0;
     }
 
     if (cmd == "register-shell") {
         std::string err;
-        if (!wsm::runtime::register_windows_shell_associations(wsm::core::resolve_wsm_root() + "\\build\\native\\bin\\wsm.exe", err)) {
-            std::cerr << "Shell registration failed: " << err << "\n";
+        std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
+        if (!wsm::runtime::register_linux_shell_associations(launcher, err)) {
+            std::cerr << "Desktop integration failed: " << err << "\n";
             return 1;
         }
-        std::cout << "Registered Windows Explorer double-click handlers for .dmg, .pkg, and .app (HKCU).\n";
+        std::cout << "Registered XDG MIME handlers (.dmg, .pkg, .mpkg) and WSML .desktop entry.\n";
         return 0;
     }
 
     if (cmd == "qmp-status") {
-        wsm::core::QmpUnixClient qmp;
+        wsm::core::QmpUnixClient qmp(qmp_sock);
         std::string resp;
         if (!qmp.execute("{\"execute\":\"query-status\"}", resp)) {
             std::cerr << "QMP AF_UNIX query failed: " << resp << "\n";
@@ -256,19 +357,18 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "qmp-type" && argc >= 3) {
-        wsm::core::QmpUnixClient qmp;
-        // Send Ctrl+C first to clear any partial bash line
+        wsm::core::QmpUnixClient qmp(qmp_sock);
         std::string resp;
         qmp.execute("{\"execute\":\"send-key\",\"arguments\":{\"keys\":[{\"type\":\"qcode\",\"data\":\"ctrl\"},{\"type\":\"qcode\",\"data\":\"c\"}],\"hold-time\":40}}", resp);
-        Sleep(200);
+        sleep_ms(200);
         qmp.type_ascii_text(std::string(argv[2]) + "\n");
         std::cout << "Cleared prompt and typed command into guest via AF_UNIX QMP.\n";
         return 0;
     }
 
     if (cmd == "qmp-dump" && argc >= 3) {
-        wsm::core::QmpUnixClient qmp;
-        std::string ppm = wsm::core::resolve_wsm_root() + "\\cache\\tmp\\cli_screendump.ppm";
+        wsm::core::QmpUnixClient qmp(qmp_sock);
+        std::string ppm = wsm::core::resolve_runtime_sock_dir() + "/cli_screendump.ppm";
         std::string err;
         if (!qmp.capture_screendump_ppm(ppm, err)) {
             std::cerr << "QMP screendump failed: " << err << "\n";
@@ -280,7 +380,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::ofstream f(argv[2], std::ios::binary | std::ios::trunc);
-        f.write(reinterpret_cast<const char*>(bmp.data()), bmp.size());
+        f.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
         std::cout << "Captured headless setup frame to " << argv[2] << " (" << bmp.size() << " bytes)\n";
         return 0;
     }
@@ -292,7 +392,7 @@ int main(int argc, char** argv) {
             std::cerr << "Compositor start failed: " << err << "\n";
             return 1;
         }
-        std::cout << "Benchmarking DirectComposition on " << comp.gpu_adapter_name() << " (1920x1080, 120 frames)...\n";
+        std::cout << "Benchmarking Wayland + Vulkan RootlessCompositor on " << comp.gpu_adapter_name() << " (1920x1080, 120 frames)...\n";
         auto full = comp.benchmark_present(1920, 1080, 120, false);
         auto dirty = comp.benchmark_present(1920, 1080, 120, true);
         std::cout << "  Full-frame 1080p : avg=" << full.avg_us << " us, p50=" << full.p50_us
@@ -310,15 +410,16 @@ int main(int argc, char** argv) {
             std::cerr << "Compositor start failed: " << err << "\n";
             return 1;
         }
-        std::cout << "DirectComposition initialized on GPU: " << comp.gpu_adapter_name() << "\n";
+        std::cout << "Wayland + Vulkan compositor initialized on GPU: " << comp.gpu_adapter_name() << "\n";
 
         wsm::proto::WindowDescriptor desc{};
         desc.window_id = 1001;
-        desc.pid = GetCurrentProcessId();
+        desc.pid = static_cast<uint32_t>(::getpid());
+        desc.style_flags = (1u << 3);
         desc.bounds = {120, 120, 640, 360};
         desc.visible = 1;
-        comp.create_or_update_window(desc, "WSM DirectComposition Hardware Surface Check");
-        Sleep(150);
+        comp.create_or_update_window(desc, "WSML Wayland + Vulkan Hardware Surface Check");
+        sleep_ms(150);
 
         std::vector<uint8_t> pixels(640u * 360u * 4u, 0xFF);
         for (uint32_t y = 0; y < 360; ++y) {
@@ -334,9 +435,9 @@ int main(int argc, char** argv) {
         auto wins = comp.list_windows();
         std::cout << "Presented hardware frame: " << (presented ? "OK" : "FAIL")
                   << " | Active windows: " << wins.size() << "\n";
-        Sleep(250);
+        sleep_ms(250);
         comp.destroy_window(1001);
-        Sleep(100);
+        sleep_ms(100);
         comp.stop();
         return presented ? 0 : 1;
     }
@@ -344,10 +445,10 @@ int main(int argc, char** argv) {
     if (cmd == "audio-verify") {
         wsm::services::WasapiAudioBridge audio;
         if (!audio.initialize(48000, 2)) {
-            std::cerr << "WASAPI initialization failed.\n";
+            std::cerr << "PipeWire audio initialization failed.\n";
             return 1;
         }
-        std::cout << "WASAPI initialized on endpoint: " << audio.device_name() << "\n";
+        std::cout << "PipeWire audio initialized on endpoint: " << audio.device_name() << "\n";
         std::vector<float> silence(480 * 2, 0.0f);
         bool ok = audio.write_float_pcm(silence.data(), 480);
         std::cout << "PCM buffer submission: " << (ok ? "OK" : "FAIL") << "\n";

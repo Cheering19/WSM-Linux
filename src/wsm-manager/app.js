@@ -1,5 +1,5 @@
 "use strict";
-// WSM library. Talks to wsmd on 127.0.0.1:17421. Never shows virtualization vocabulary to the user.
+// WSML library. Talks to wsmld on 127.0.0.1:17421. Never shows virtualization vocabulary to the user.
 const API = location.origin.startsWith("http") ? location.origin : "http://127.0.0.1:17421";
 const $ = (id) => document.getElementById(id);
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -189,7 +189,7 @@ async function openApp(app) {
   try {
     const r = await api("/api/apps/launch", { method: "POST", body: app.id });
     if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
-  } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
+  } catch { toast("WSML's background service isn't responding. Close and reopen WSML.", "bad"); }
   // Keep bouncing until its window shows up (or give up after a while).
   const t0 = Date.now();
   const wait = setInterval(() => {
@@ -233,7 +233,7 @@ async function addBuiltin(b) {
   if (state.install && state.install.running) { toast("Another app is being added. One moment."); return; }
   let r;
   try { r = await api("/api/apps/add-builtin", { method: "POST", body: b.path }); }
-  catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
+  catch { toast("WSML's background service isn't responding. Close and reopen WSML.", "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't add ${b.name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 5, stage: "Getting ready", file: b.path.split("/").pop() };
   renderApps();
@@ -244,7 +244,7 @@ async function installFile(path) {
   const name = path.split(/[\\/]/).pop();
   let r;
   try { r = await api("/api/apps/install", { method: "POST", body: path }); }
-  catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
+  catch { toast("WSML's background service isn't responding. Close and reopen WSML.", "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't install ${name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 2, stage: "Getting ready", file: name };
   renderApps();
@@ -281,8 +281,9 @@ async function pollInstall() {
   installTimer = setTimeout(pollInstall, state.install && state.install.running ? 500 : 2000);
 }
 
-// Drop a Mac app anywhere on the window to install it. The page can't see file paths, so it
-// hands the files to WSM's window, which posts the real path back.
+// Drop a Mac app anywhere on the window to install it. wsml-manager (WebKitGTK) intercepts
+// Wayland file URI drops and invokes window.wsmlDropInstall(localPath).
+window.wsmlDropInstall = (p) => { if (p) installFile(p); };
 window.chrome?.webview?.addEventListener("message", (e) => { if (e.data?.installPath) installFile(e.data.installPath); });
 let dragDepth = 0;
 document.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; document.body.classList.add("dropping"); });
@@ -295,7 +296,6 @@ document.addEventListener("drop", (e) => {
   const files = e.dataTransfer?.files;
   if (files?.length && window.chrome?.webview?.postMessageWithAdditionalObjects)
     window.chrome.webview.postMessageWithAdditionalObjects("install", files);
-  else if (files?.length) toast("Drop files on the WSM window to install them.");
 });
 
 // ---------- context menu ----------
@@ -316,7 +316,7 @@ $("menu").addEventListener("click", async (e) => {
   if (act === "remove") {
     const tile = document.querySelector(`.tile[data-id="${CSS.escape(app.id)}"]`);
     if (tile && !reduceMotion) {
-      tile.animate([{ opacity: 1, transform: "scale(1)" }, { opacity: 0, transform: "scale(.6)", filter: "blur(4px)" }],
+      tile.animate([{ opacity: 1, transform: "scale(1)" }, { opacity: 0, transform: "scale(.6)" }],
                    { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)", fill: "forwards" });
       await new Promise((r) => setTimeout(r, 300));
     }
@@ -407,14 +407,54 @@ async function checkStorage() {
 
 $("free-space").onclick = async () => {
   const r = await api("/api/vm/compact", { method: "POST" }).catch(() => null);
-  toast(r && r.ok ? "WSM will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
+  toast(r && r.ok ? "WSML will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
 };
+
+function syncSegPair(onBtn, offBtn, isFirstOn) {
+  if (!onBtn || !offBtn) return;
+  onBtn.classList.toggle("on", isFirstOn);
+  onBtn.setAttribute("aria-checked", String(isFirstOn));
+  offBtn.classList.toggle("on", !isFirstOn);
+  offBtn.setAttribute("aria-checked", String(!isFirstOn));
+}
+
+async function loadDesktopSettings() {
+  try {
+    const s = await api("/api/settings");
+    if (s && typeof s.ctrl_as_cmd === "boolean") {
+      syncSegPair($("kbd-cmd"), $("kbd-raw"), s.ctrl_as_cmd);
+      syncSegPair($("wm-float"), $("wm-tile"), !s.hyprland_tiling);
+      syncSegPair($("share-on"), $("share-off"), s.share_host !== false);
+    }
+  } catch {}
+  try {
+    const th = await api("/api/theme");
+    if (th && th.omarchy && /^#[0-9a-fA-F]{6}$/.test(th.accent)) {
+      document.documentElement.style.setProperty("--accent", th.accent);
+      document.documentElement.style.setProperty("--brand-1", th.accent);
+    }
+  } catch {}
+}
+
+if ($("kbd-cmd")) {
+  $("kbd-cmd").onclick = async () => { syncSegPair($("kbd-cmd"), $("kbd-raw"), true); await api("/api/settings", { method: "POST", body: JSON.stringify({ ctrl_as_cmd: true }) }); };
+  $("kbd-raw").onclick = async () => { syncSegPair($("kbd-cmd"), $("kbd-raw"), false); await api("/api/settings", { method: "POST", body: JSON.stringify({ ctrl_as_cmd: false }) }); };
+}
+if ($("wm-float")) {
+  $("wm-float").onclick = async () => { syncSegPair($("wm-float"), $("wm-tile"), true); await api("/api/settings", { method: "POST", body: JSON.stringify({ hyprland_tiling: false }) }); };
+  $("wm-tile").onclick = async () => { syncSegPair($("wm-float"), $("wm-tile"), false); await api("/api/settings", { method: "POST", body: JSON.stringify({ hyprland_tiling: true }) }); };
+}
+if ($("share-on")) {
+  $("share-on").onclick = async () => { syncSegPair($("share-on"), $("share-off"), true); await api("/api/share", { method: "POST", body: "on" }); };
+  $("share-off").onclick = async () => { syncSegPair($("share-on"), $("share-off"), false); await api("/api/share", { method: "POST", body: "off" }); };
+}
 
 refreshApps();
 refreshRuntime();
 pollInstall();
 checkStorage();
+loadDesktopSettings();
 setInterval(refreshRuntime, 2500);
 
-// Deep link: WsmManager.exe --settings opens straight to Settings.
+// Deep link: wsml-manager --settings opens straight to Settings.
 if (location.hash === "#settings") setSettings(true);

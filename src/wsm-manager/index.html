@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WSM</title>
+  <title>WSML</title>
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
 <body>
@@ -42,7 +42,7 @@
         <span></span>
       </div>
       <h2>Bring your first Mac app</h2>
-      <p>Drop a <kbd>.dmg</kbd>, <kbd>.pkg</kbd>, <kbd>.zip</kbd> or <kbd>.app</kbd> here, or double-click one in File Explorer. It lands on your Desktop and in Start, and opens in its own window.</p>
+      <p>Drop a <kbd>.dmg</kbd>, <kbd>.pkg</kbd>, <kbd>.zip</kbd> or <kbd>.app</kbd> here, or double-click one in your file manager. It lands in your app launcher and opens in its own Wayland window.</p>
       <button class="btn primary" id="empty-add">Choose a file</button>
     </section>
   </main>
@@ -90,7 +90,7 @@
               <div class="row-title">Storage</div>
               <div class="row-sub" id="storage-note">—</div>
             </div>
-            <button class="btn" id="free-space" title="Gives unused space inside macOS back to Windows. Runs the next time no Mac app is open.">Free up space</button>
+            <button class="btn" id="free-space" title="Gives unused space inside macOS back to Linux via zstd compaction. Runs the next time no Mac app is open.">Free up space</button>
           </div>
           <div class="row">
             <div>
@@ -103,12 +103,48 @@
       </section>
 
       <section class="group">
+        <h3>Desktop &amp; Hyprland</h3>
+        <div class="group-card">
+          <div class="row">
+            <div>
+              <div class="row-title">Keyboard shortcuts</div>
+              <div class="row-sub">Send Ctrl as macOS Command so Ctrl+C/V/S work and Super stays free for Hyprland.</div>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Keyboard shortcuts">
+              <button role="radio" aria-checked="true" class="seg on" id="kbd-cmd">Ctrl = ⌘</button>
+              <button role="radio" aria-checked="false" class="seg" id="kbd-raw">Native</button>
+            </div>
+          </div>
+          <div class="row">
+            <div>
+              <div class="row-title">Hyprland windows</div>
+              <div class="row-sub">Float preserves macOS rounded corners &amp; titlebars; Tile resizes apps into Hyprland layouts.</div>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Window mode">
+              <button role="radio" aria-checked="true" class="seg on" id="wm-float">Float</button>
+              <button role="radio" aria-checked="false" class="seg" id="wm-tile">Tile</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="group">
         <h3>Files</h3>
         <div class="group-card">
           <div class="row">
             <div>
+              <div class="row-title">Linux drives in macOS</div>
+              <div class="row-sub">Mounted at ~/Linux inside your Mac apps.</div>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Host drive sharing">
+              <button role="radio" aria-checked="true" class="seg on" id="share-on">On</button>
+              <button role="radio" aria-checked="false" class="seg" id="share-off">Off</button>
+            </div>
+          </div>
+          <div class="row">
+            <div>
               <div class="row-title">Shared folder</div>
-              <div class="row-sub">Files here are available to your Mac apps.</div>
+              <div class="row-sub">Open the dedicated WSML shared folder in your file manager.</div>
             </div>
             <button class="btn" id="open-shared">Open</button>
           </div>
@@ -132,10 +168,17 @@
             </div>
             <a class="btn" href="/setup">Repair</a>
           </div>
+          <div class="row">
+            <div>
+              <div class="row-title">Remove macOS support</div>
+              <div class="row-sub">Deletes the macOS runtime, its Mac apps and WSML's launcher entries. You review everything first.</div>
+            </div>
+            <a class="btn" href="/uninstall">Remove…</a>
+          </div>
         </div>
       </section>
 
-      <p class="about"><img src="/ui/wsm.png" alt="" /><span id="about">WSM 0.3</span></p>
+      <p class="about"><img src="/ui/wsm.png" alt="" /><span id="about">WSML 0.3 · Linux &amp; Hyprland</span></p>
     </div>
   </aside>
 

@@ -13,6 +13,10 @@ runtime/images/
 runtime/snapshots/
 runtime/apps/
 runtime/reims-ctl/
+runtime/reims-ctl-config/
+runtime/shared/
+runtime/templates/
+fs/
 runtime/config/local*.json
 
 *.dmg
@@ -67,3 +71,7 @@ runtime/config/share-token
 runtime/config/share-off
 runtime/config/hidden-apps.txt
 runtime/config/setup-running
+runtime/config/no-ctrl-swap
+runtime/config/hyprland-tile
+runtime/config/no-autostart
+*.AppImage

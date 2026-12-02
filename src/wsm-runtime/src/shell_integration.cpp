@@ -1,23 +1,17 @@
 #include "wsm/shell_integration.hpp"
+#include "wsm/paths.hpp"
 
-#include <windows.h>
-#include <shlobj.h>
-#include <objbase.h>
-#include <wrl/client.h>
-#include <propkey.h>
-#include <propvarutil.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <thread>
 #include <vector>
-
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "advapi32.lib")
-#pragma comment(lib, "propsys.lib")
 
 namespace wsm::runtime {
 
@@ -30,39 +24,14 @@ uint32_t read_be32(const uint8_t* p) noexcept {
            static_cast<uint32_t>(p[3]);
 }
 
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
-    return out;
-}
-
-bool set_hkcu_string(const std::string& subkey, const std::string& val_name, const std::string& data) {
-    HKEY hKey = nullptr;
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-    LONG rc = RegSetValueExA(hKey, val_name.empty() ? nullptr : val_name.c_str(), 0, REG_SZ,
-                             reinterpret_cast<const BYTE*>(data.c_str()),
-                             static_cast<DWORD>(data.size() + 1));
-    RegCloseKey(hKey);
-    return rc == ERROR_SUCCESS;
-}
-
-} // namespace
-
-bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_out_path) {
+bool extract_best_icns_png_bytes(const std::string& icns_path, std::vector<uint8_t>& best_png) {
     std::ifstream f(icns_path, std::ios::binary);
     if (!f) return false;
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     if (data.size() < 8 || std::memcmp(data.data(), "icns", 4) != 0) return false;
 
-    // Look for PNG-bearing icon chunks in descending resolution preference
-    // ic08 (256x256), ic09 (512x512), ic10 (1024x1024), ic07 (128x128)
     const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    std::vector<uint8_t> best_png;
+    best_png.clear();
     int best_rank = -1;
 
     size_t pos = 8;
@@ -73,9 +42,9 @@ bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_ou
 
         size_t payload_len = len - 8;
         const uint8_t* payload = data.data() + pos + 8;
-        if (payload_len > 8 && std::memcmp(payload, png_sig, 8) == 0) {
+        if (payload_len >= 8 && std::memcmp(payload, png_sig, 8) == 0) {
             int rank = 0;
-            if (std::memcmp(tag, "ic08", 4) == 0) rank = 4;      // 256x256 ideal for Windows ICO
+            if (std::memcmp(tag, "ic08", 4) == 0) rank = 4;      // 256x256
             else if (std::memcmp(tag, "ic09", 4) == 0) rank = 3; // 512x512
             else if (std::memcmp(tag, "ic07", 4) == 0) rank = 2; // 128x128
             else if (std::memcmp(tag, "ic10", 4) == 0) rank = 1; // 1024x1024
@@ -86,139 +55,267 @@ bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_ou
         }
         pos += len;
     }
+    return !best_png.empty();
+}
 
-    if (best_png.empty()) return false;
+std::string sanitize_desktop_id(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') out.push_back(c);
+        else out.push_back('_');
+    }
+    return out.empty() ? "mac_app" : out;
+}
+
+std::string sanitize_desktop_val(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c != '\r' && c != '\n') out.push_back(c);
+    }
+    return out;
+}
+
+void run_quiet_bg(const std::vector<std::string>& args) {
+    if (args.empty()) return;
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            ::dup2(dn, STDIN_FILENO);
+            ::dup2(dn, STDOUT_FILENO);
+            ::dup2(dn, STDERR_FILENO);
+            ::close(dn);
+        }
+        std::vector<char*> cargs;
+        for (const auto& s : args) cargs.push_back(const_cast<char*>(s.c_str()));
+        cargs.push_back(nullptr);
+        ::execvp(cargs[0], cargs.data());
+        ::_exit(0);
+    } else if (pid > 0) {
+        int st = 0;
+        ::waitpid(pid, &st, 0);
+    }
+}
+
+std::string resolve_launcher_exec_prefix() {
+    std::string appimage = core::env_str("APPIMAGE");
+    if (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0) {
+        return "\"" + appimage + "\" --launch";
+    }
+    std::string bin = core::resolve_internal_bin("wsmllaunch");
+    return "\"" + bin + "\"";
+}
+
+} // namespace
+
+bool extract_icns_png(const std::string& icns_path, const std::string& png_out_path) {
+    std::vector<uint8_t> best_png;
+    if (!extract_best_icns_png_bytes(icns_path, best_png)) return false;
+    std::filesystem::create_directories(std::filesystem::path(png_out_path).parent_path());
+    std::ofstream out(png_out_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(best_png.data()), static_cast<std::streamsize>(best_png.size()));
+    return out.good();
+}
+
+bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_out_path) {
+    std::vector<uint8_t> best_png;
+    if (!extract_best_icns_png_bytes(icns_path, best_png)) return false;
 
     std::filesystem::create_directories(std::filesystem::path(ico_out_path).parent_path());
     std::ofstream out(ico_out_path, std::ios::binary | std::ios::trunc);
     if (!out) return false;
 
-    // ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes) + PNG payload
     uint8_t hdr[22] = {};
-    hdr[2] = 1; // type = 1 (ICO)
-    hdr[4] = 1; // count = 1 image
-    hdr[6] = 0; // width = 256 (0 encodes 256 in ICO)
-    hdr[7] = 0; // height = 256
-    hdr[10] = 1; // planes
-    hdr[12] = 32; // bpp
+    hdr[2] = 1;
+    hdr[4] = 1;
+    hdr[6] = 0;
+    hdr[7] = 0;
+    hdr[10] = 1;
+    hdr[12] = 32;
     uint32_t png_sz = static_cast<uint32_t>(best_png.size());
     uint32_t offset = 22;
     std::memcpy(hdr + 14, &png_sz, 4);
     std::memcpy(hdr + 18, &offset, 4);
 
     out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-    out.write(reinterpret_cast<const char*>(best_png.data()), best_png.size());
+    out.write(reinterpret_cast<const char*>(best_png.data()), static_cast<std::streamsize>(best_png.size()));
     return out.good();
 }
 
-namespace {
-
-std::wstring launcher_exe_path() {
-    wchar_t buf[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return (std::filesystem::path(buf).parent_path() / L"wsmlaunch.exe").wstring();
-}
-
-// Windows forbids these in file names; a Mac app name can contain them (e.g. "Foo: Bar").
-std::wstring safe_file_name(const std::string& name) {
-    std::wstring w = utf8_to_wide(name);
-    for (auto& c : w) if (wcschr(L"<>:\"/\\|?*", c) || c < 32) c = L' ';
-    while (!w.empty() && (w.back() == L' ' || w.back() == L'.')) w.pop_back();
-    return w.empty() ? L"Mac app" : w;
-}
-
-std::filesystem::path known_folder(REFKNOWNFOLDERID id) {
-    PWSTR p = nullptr;
-    std::filesystem::path out;
-    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) out = p;
-    CoTaskMemFree(p);
-    return out;
-}
-
-bool write_link(const std::filesystem::path& lnk, const std::string& app_name, const std::string& bundle_id,
-                const std::string& ico_path) {
-    Microsoft::WRL::ComPtr<IShellLinkW> link;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return false;
-    std::wstring exe = launcher_exe_path();
-    link->SetPath(exe.c_str());
-    link->SetWorkingDirectory(std::filesystem::path(exe).parent_path().wstring().c_str());
-    link->SetArguments(utf8_to_wide("\"" + bundle_id + "\"").c_str());
-    link->SetDescription(utf8_to_wide(app_name).c_str());
-    if (!ico_path.empty() && std::filesystem::exists(ico_path)) link->SetIconLocation(utf8_to_wide(ico_path).c_str(), 0);
-    // Each Mac app gets its own taskbar identity, so it groups and pins as itself, not as WSM.
-    Microsoft::WRL::ComPtr<IPropertyStore> props;
-    if (SUCCEEDED(link.As(&props))) {
-        PROPVARIANT pv;
-        std::wstring aumid = utf8_to_wide("WSM.App." + bundle_id);
-        if (SUCCEEDED(InitPropVariantFromString(aumid.c_str(), &pv))) {
-            props->SetValue(PKEY_AppUserModel_ID, pv);
-            PropVariantClear(&pv);
-            props->Commit();
-        }
-    }
-    Microsoft::WRL::ComPtr<IPersistFile> persist;
-    return SUCCEEDED(link.As(&persist)) && SUCCEEDED(persist->Save(lnk.wstring().c_str(), TRUE));
-}
-
-template <typename F> void on_sta(F&& f) {
-    // COM shell objects need an STA; wsmd's request thread may be MTA.
-    std::thread t([&] {
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        f();
-        if (SUCCEEDED(hr)) CoUninitialize();
-    });
-    t.join();
-}
-
-} // namespace
-
 bool create_app_start_menu_shortcut(const std::string& app_name,
                                     const std::string& bundle_id,
-                                    const std::string& ico_path,
-                                    std::string& out_lnk_path) {
-    // Installed Mac apps appear exactly like Windows apps: their own entry at the top level of the
-    // Start menu and an icon on the Desktop, both with the app's real icon.
-    bool ok = false;
-    on_sta([&] {
-        std::wstring file = safe_file_name(app_name) + L".lnk";
-        auto start = known_folder(FOLDERID_Programs) / file;
-        auto desk = known_folder(FOLDERID_Desktop) / file;
-        ok = write_link(start, app_name, bundle_id, ico_path);
-        write_link(desk, app_name, bundle_id, ico_path);
-        out_lnk_path = start.string();
-    });
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    return ok;
-}
-
-void remove_app_shortcuts(const std::string& app_name) {
-    std::wstring file = safe_file_name(app_name) + L".lnk";
+                                    const std::string& icon_path,
+                                    std::string& out_desktop_path) {
+    namespace fs = std::filesystem;
     std::error_code ec;
-    std::filesystem::remove(known_folder(FOLDERID_Programs) / file, ec);
-    std::filesystem::remove(known_folder(FOLDERID_Desktop) / file, ec);
-    std::filesystem::remove(known_folder(FOLDERID_Programs) / L"WSM Apps" / file, ec);  // pre-0.2 location
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-}
+    std::string safe_id = sanitize_desktop_id(bundle_id);
+    std::string wm_class = "wsml.app." + safe_id;
 
-bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err) {
-    struct Assoc { const char* ext; const char* prog_id; const char* desc; };
-    const Assoc list[] = {
-        {".dmg", "WSM.MacDiskImage", "macOS Disk Image (WSM)"},
-        {".pkg", "WSM.MacPackage",   "macOS Installer Package (WSM)"},
-        {".app", "WSM.MacAppBundle", "macOS Application Bundle (WSM)"},
-    };
+    fs::path apps_dir = fs::path(core::xdg_data_home()) / "applications";
+    fs::path icons_dir = fs::path(core::xdg_data_home()) / "icons" / "hicolor" / "256x256" / "apps";
+    fs::create_directories(apps_dir, ec);
+    fs::create_directories(icons_dir, ec);
 
-    for (const auto& a : list) {
-        if (!set_hkcu_string(std::string("Software\\Classes\\") + a.ext, "", a.prog_id) ||
-            !set_hkcu_string(std::string("Software\\Classes\\") + a.prog_id, "", a.desc) ||
-            !set_hkcu_string(std::string("Software\\Classes\\") + a.prog_id + "\\shell\\open\\command",
-                             "", "\"" + wsm_exe_path + "\" --install \"%1\"") ||
-            !set_hkcu_string(std::string("Software\\Classes\\") + a.prog_id + "\\DefaultIcon", "", "\"" + wsm_exe_path + "\",0")) {
-            err = std::string("Failed to write HKCU shell association for ") + a.ext;
-            return false;
+    std::string installed_icon = wm_class;
+    fs::path dest_png = icons_dir / (wm_class + ".png");
+
+    if (!icon_path.empty() && fs::exists(icon_path, ec)) {
+        std::ifstream f(icon_path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string png_sig("\x89PNG\r\n\x1a\n", 8);
+        size_t p = bytes.find(png_sig);
+        if (p != std::string::npos) {
+            std::ofstream pf(dest_png, std::ios::binary | std::ios::trunc);
+            pf.write(bytes.data() + p, static_cast<std::streamsize>(bytes.size() - p));
+            installed_icon = dest_png.string();
+        } else if (fs::path(icon_path).extension() == ".icns") {
+            if (extract_icns_png(icon_path, dest_png.string())) {
+                installed_icon = dest_png.string();
+            }
         }
     }
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+
+    fs::path desktop_file = apps_dir / (wm_class + ".desktop");
+    std::ofstream df(desktop_file, std::ios::trunc);
+    if (!df) return false;
+
+    std::string clean_name = sanitize_desktop_val(app_name.empty() ? bundle_id : app_name);
+    df << "[Desktop Entry]\n"
+       << "Type=Application\n"
+       << "Version=1.0\n"
+       << "Name=" << clean_name << "\n"
+       << "Comment=" << clean_name << " (macOS via WSML)\n"
+       << "Exec=" << resolve_launcher_exec_prefix() << " \"" << sanitize_desktop_val(bundle_id) << "\"\n"
+       << "Icon=" << installed_icon << "\n"
+       << "Terminal=false\n"
+       << "Categories=Utility;X-WSML;\n"
+       << "StartupWMClass=" << wm_class << "\n"
+       << "StartupNotify=false\n";
+    df.close();
+    ::chmod(desktop_file.c_str(), 0755);
+
+    out_desktop_path = desktop_file.string();
+    run_quiet_bg({"update-desktop-database", apps_dir.string()});
+    return true;
+}
+
+void remove_app_shortcuts(const std::string& app_name_or_bundle_id) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path apps_dir = fs::path(core::xdg_data_home()) / "applications";
+    fs::path icons_dir = fs::path(core::xdg_data_home()) / "icons" / "hicolor" / "256x256" / "apps";
+
+    std::string safe_id = sanitize_desktop_id(app_name_or_bundle_id);
+    fs::remove(apps_dir / ("wsml.app." + safe_id + ".desktop"), ec);
+    fs::remove(icons_dir / ("wsml.app." + safe_id + ".png"), ec);
+
+    // Also scan by Name= in case caller passed display name (e.g. "Safari")
+    if (fs::is_directory(apps_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(apps_dir, ec)) {
+            std::string fn = entry.path().filename().string();
+            if (fn.rfind("wsml.app.", 0) != 0) continue;
+            std::ifstream f(entry.path());
+            std::string line;
+            while (std::getline(f, line)) {
+                if (line == "Name=" + app_name_or_bundle_id) {
+                    f.close();
+                    std::string stem = entry.path().stem().string();
+                    fs::remove(entry.path(), ec);
+                    fs::remove(icons_dir / (stem + ".png"), ec);
+                    break;
+                }
+            }
+        }
+    }
+    run_quiet_bg({"update-desktop-database", apps_dir.string()});
+}
+
+bool register_linux_shell_associations(const std::string& launcher_exe_path, std::string& err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    fs::path mime_pkg_dir = fs::path(core::xdg_data_home()) / "mime" / "packages";
+    fs::path apps_dir = fs::path(core::xdg_data_home()) / "applications";
+    fs::path icons_dir = fs::path(core::xdg_data_home()) / "icons" / "hicolor" / "256x256" / "apps";
+    fs::create_directories(mime_pkg_dir, ec);
+    fs::create_directories(apps_dir, ec);
+    fs::create_directories(icons_dir, ec);
+
+    // Copy WSML brand icon into hicolor theme
+    std::string brand_png = core::resolve_bundle_root() + "/assets/brand/wsm-256.png";
+    if (!fs::exists(brand_png, ec)) brand_png = core::resolve_ui_dir() + "/wsm.png";
+    if (fs::exists(brand_png, ec)) {
+        fs::copy_file(brand_png, icons_dir / "wsml.png", fs::copy_options::overwrite_existing, ec);
+    }
+
+    fs::path mime_xml = mime_pkg_dir / "wsml-macos.xml";
+    std::ofstream mf(mime_xml, std::ios::trunc);
+    if (!mf) {
+        err = "Failed to write " + mime_xml.string();
+        return false;
+    }
+    mf << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+       << "<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n"
+       << "  <mime-type type=\"application/x-apple-diskimage\">\n"
+       << "    <comment>macOS Disk Image (WSML)</comment>\n"
+       << "    <glob pattern=\"*.dmg\"/>\n"
+       << "  </mime-type>\n"
+       << "  <mime-type type=\"application/x-apple-installer-package\">\n"
+       << "    <comment>macOS Installer Package (WSML)</comment>\n"
+       << "    <glob pattern=\"*.pkg\"/>\n"
+       << "    <glob pattern=\"*.mpkg\"/>\n"
+       << "  </mime-type>\n"
+       << "</mime-info>\n";
+    mf.close();
+
+    std::string appimage = core::env_str("APPIMAGE");
+    std::string install_cmd = (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0)
+        ? ("\"" + appimage + "\" --install %f")
+        : ("\"" + launcher_exe_path + "\" --install %f");
+    std::string manager_cmd = (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0)
+        ? ("\"" + appimage + "\"")
+        : ("\"" + core::resolve_internal_bin("wsml-manager") + "\"");
+
+    fs::path inst_desktop = apps_dir / "wsml-installer.desktop";
+    std::ofstream idf(inst_desktop, std::ios::trunc);
+    if (!idf) {
+        err = "Failed to write " + inst_desktop.string();
+        return false;
+    }
+    idf << "[Desktop Entry]\n"
+        << "Type=Application\n"
+        << "Name=Install macOS App (WSML)\n"
+        << "Exec=" << install_cmd << "\n"
+        << "Icon=" << (icons_dir / "wsml.png").string() << "\n"
+        << "Terminal=false\n"
+        << "NoDisplay=true\n"
+        << "MimeType=application/x-apple-diskimage;application/x-apple-installer-package;\n";
+    idf.close();
+    ::chmod(inst_desktop.c_str(), 0755);
+
+    fs::path mgr_desktop = apps_dir / "wsml.desktop";
+    std::ofstream mdf(mgr_desktop, std::ios::trunc);
+    if (mdf) {
+        mdf << "[Desktop Entry]\n"
+            << "Type=Application\n"
+            << "Version=1.0\n"
+            << "Name=WSML\n"
+            << "GenericName=Subsystem for macOS on Linux\n"
+            << "Comment=Run macOS applications seamlessly on Linux & Hyprland\n"
+            << "Exec=" << manager_cmd << "\n"
+            << "Icon=" << (icons_dir / "wsml.png").string() << "\n"
+            << "Terminal=false\n"
+            << "Categories=System;Emulator;\n"
+            << "StartupWMClass=wsml\n";
+        mdf.close();
+        ::chmod(mgr_desktop.c_str(), 0755);
+    }
+
+    run_quiet_bg({"update-mime-database", (fs::path(core::xdg_data_home()) / "mime").string()});
+    run_quiet_bg({"update-desktop-database", apps_dir.string()});
+    run_quiet_bg({"xdg-mime", "default", "wsml-installer.desktop",
+                  "application/x-apple-diskimage", "application/x-apple-installer-package"});
     return true;
 }
 

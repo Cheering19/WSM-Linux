@@ -1,22 +1,23 @@
 #include "wsm/guest_bridge.hpp"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
-
-#pragma comment(lib, "ws2_32.lib")
 
 namespace wsm::runtime {
 
 namespace {
 
-bool recv_exact(SOCKET s, void* buf, size_t len) {
+bool recv_exact(int s, void* buf, size_t len) {
     auto* p = static_cast<uint8_t*>(buf);
     while (len > 0) {
-        int n = recv(s, reinterpret_cast<char*>(p), static_cast<int>(len), 0);
+        ssize_t n = ::recv(s, p, len, 0);
         if (n <= 0) return false;
         p += n;
         len -= static_cast<size_t>(n);
@@ -24,10 +25,10 @@ bool recv_exact(SOCKET s, void* buf, size_t len) {
     return true;
 }
 
-bool send_exact(SOCKET s, const void* buf, size_t len) {
+bool send_exact(int s, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     while (len > 0) {
-        int n = send(s, reinterpret_cast<const char*>(p), static_cast<int>(len), 0);
+        ssize_t n = ::send(s, p, len, MSG_NOSIGNAL);
         if (n <= 0) return false;
         p += n;
         len -= static_cast<size_t>(n);
@@ -57,9 +58,10 @@ void GuestBridge::stop() {
     if (!running_.exchange(false)) return;
     {
         std::lock_guard<std::mutex> lock(send_mutex_);
-        if (sock_ != INVALID_SOCKET) {
-            closesocket(static_cast<SOCKET>(sock_));
-            sock_ = INVALID_SOCKET;
+        if (sock_ >= 0) {
+            ::shutdown(sock_, SHUT_RDWR);
+            ::close(sock_);
+            sock_ = -1;
         }
     }
     if (thread_.joinable()) thread_.join();
@@ -69,7 +71,7 @@ void GuestBridge::stop() {
 bool GuestBridge::send_frame(proto::Channel ch, proto::MsgType type, const void* payload, uint32_t size) {
     if (!connected_.load()) return false;
     std::lock_guard<std::mutex> lock(send_mutex_);
-    if (sock_ == INVALID_SOCKET) return false;
+    if (sock_ < 0) return false;
 
     proto::FrameHeader hdr{};
     hdr.channel = static_cast<uint16_t>(ch);
@@ -77,10 +79,9 @@ bool GuestBridge::send_frame(proto::Channel ch, proto::MsgType type, const void*
     hdr.seq = seq_.fetch_add(1);
     hdr.payload_size = size;
 
-    SOCKET s = static_cast<SOCKET>(sock_);
-    if (!send_exact(s, &hdr, sizeof(hdr))) return false;
+    if (!send_exact(sock_, &hdr, sizeof(hdr))) return false;
     if (size > 0 && payload) {
-        if (!send_exact(s, payload, size)) return false;
+        if (!send_exact(sock_, payload, size)) return false;
     }
     events_tx_.fetch_add(1);
     return true;
@@ -90,26 +91,26 @@ void GuestBridge::io_loop() {
     std::vector<uint8_t> payload;
 
     while (running_.load()) {
-        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (s == INVALID_SOCKET) {
-            Sleep(500);
+        int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        if (s < 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
             continue;
         }
 
-        sockaddr_in addr{};
+        struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port_);
-        inet_pton(AF_INET, host_.c_str(), &addr.sin_addr);
+        ::inet_pton(AF_INET, host_.c_str(), &addr.sin_addr);
 
-        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            closesocket(s);
-            Sleep(500);
+        if (::connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(s);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
             continue;
         }
 
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
-            sock_ = static_cast<uintptr_t>(s);
+            sock_ = s;
         }
         connected_.store(true);
 
@@ -174,9 +175,9 @@ void GuestBridge::io_loop() {
         connected_.store(false);
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
-            if (sock_ != INVALID_SOCKET) {
-                closesocket(static_cast<SOCKET>(sock_));
-                sock_ = INVALID_SOCKET;
+            if (sock_ >= 0) {
+                ::close(sock_);
+                sock_ = -1;
             }
         }
     }

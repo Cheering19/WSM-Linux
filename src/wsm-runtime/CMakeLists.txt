@@ -1,3 +1,7 @@
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+pkg_check_modules(WEBKIT2GTK REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
+
 add_library(wsm-appman STATIC
     src/app_registry.cpp
     src/guest_bridge.cpp
@@ -7,6 +11,7 @@ add_library(wsm-appman STATIC
     src/window_streamer.cpp
     src/app_installer.cpp
     src/webdav_server.cpp
+    src/uninstaller.cpp
 )
 target_include_directories(wsm-appman PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -15,55 +20,36 @@ target_link_libraries(wsm-appman PUBLIC
     wsm-core
     wsm-compositor
     wsm-services
-    ws2_32
-    ole32
-    shell32
-    advapi32
-    psapi
+    Threads::Threads
 )
 
-add_executable(wsm src/wsm_cli.cpp)
-target_link_libraries(wsm PRIVATE
+add_executable(wsml src/wsm_cli.cpp)
+target_link_libraries(wsml PRIVATE
     wsm-core
     wsm-compositor
     wsm-services
     wsm-appman
 )
 
-add_executable(wsmd src/wsmd.cpp)
-target_link_libraries(wsmd PRIVATE
+add_executable(wsmld src/wsmd.cpp)
+target_link_libraries(wsmld PRIVATE
     wsm-core
     wsm-compositor
     wsm-services
     wsm-appman
-    ws2_32
 )
 
-add_executable(WsmManager WIN32 src/wsm_manager_launcher.cpp)
-target_include_directories(WsmManager PRIVATE
-    "F:/WSM/third_party/webview2/build/native/include"
-)
-target_link_libraries(WsmManager PRIVATE
+add_executable(wsml-manager src/wsm_manager_launcher.cpp)
+target_link_libraries(wsml-manager PRIVATE
     wsm-core
-    "F:/WSM/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib"
-    dwmapi
-    ole32
-    ws2_32
-    shell32
+    PkgConfig::GTK3
+    PkgConfig::WEBKIT2GTK
+    Threads::Threads
 )
 
-# Target of every Mac app's Start menu / Desktop shortcut (GUI subsystem: no console flash).
-add_executable(wsmlaunch WIN32 src/wsm_app_launcher.cpp)
-target_link_libraries(wsmlaunch PRIVATE ws2_32 shell32)
-
-# App icon: compiled with rc.exe directly (the Ninja RC rule passes "-I dir", which this rc rejects).
-set(WSM_RES "${CMAKE_CURRENT_BINARY_DIR}/wsm.res")
-add_custom_command(OUTPUT "${WSM_RES}"
-    COMMAND "${CMAKE_RC_COMPILER}" /nologo /fo "${WSM_RES}" "${CMAKE_CURRENT_SOURCE_DIR}/wsm.rc"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wsm.rc" "${CMAKE_SOURCE_DIR}/assets/brand/wsm.ico"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-add_custom_target(wsm_icon_res DEPENDS "${WSM_RES}")
-foreach(t wsm wsmd WsmManager wsmlaunch)
-    add_dependencies(${t} wsm_icon_res)
-    target_link_options(${t} PRIVATE "${WSM_RES}")
-endforeach()
+add_executable(wsmllaunch src/wsm_app_launcher.cpp)
+target_link_libraries(wsmllaunch PRIVATE
+    wsm-core
+    PkgConfig::GTK3
+    Threads::Threads
+)

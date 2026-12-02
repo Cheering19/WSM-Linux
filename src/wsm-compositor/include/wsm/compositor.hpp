@@ -11,6 +11,15 @@
 
 namespace wsm::compositor {
 
+// Flag OR'd into InputKeyEvent::vk_code when carrying a Linux evdev KEY_* scancode.
+constexpr uint32_t kLinuxEvdevKeyMask = 0x10000u;
+
+// Hit-test return codes matching original WSM's hit_caption contract.
+constexpr int kHitClient    = 0;
+constexpr int kHitCaption   = 2;
+constexpr int kHitMinButton = 8;
+constexpr int kHitMaxButton = 9;
+
 struct WindowSummary {
     uint64_t window_id = 0;
     uint32_t pid = 0;
@@ -30,14 +39,16 @@ struct InputCallbacks {
     std::function<void(const proto::InputMouseButtonEvent&)> on_mouse_button;
     std::function<void(const proto::InputScrollEvent&)> on_scroll;
     std::function<void(const proto::WindowActionEvent&)> on_window_action;
-    // For popup (guest-drawn) windows: a Win32 hit-test code for client point (x, y), e.g.
-    // HTCAPTION for empty title bar (native drag) or HTMINBUTTON for the guest's minimize
-    // button; 0 sends the point to the guest as normal input.
     std::function<int(uint64_t window_id, int x, int y)> hit_caption;
 };
 
-// Translates a Windows VK code to a macOS Carbon/CGKeyCode virtual keycode
-uint32_t vk_to_mac_keycode(uint32_t vk_code) noexcept;
+// Translates a Linux evdev scancode (with kLinuxEvdevKeyMask) or legacy VK code to macOS CGKeyCode.
+uint32_t vk_to_mac_keycode(uint32_t vk_or_evdev) noexcept;
+
+// Translates a raw Linux evdev scancode (<linux/input-event-codes.h>) to a QEMU QKeyCode.
+// When swap_ctrl_cmd is true (default), Left/Right Ctrl map to macOS Command (meta_l/meta_r)
+// and Super/Meta maps to Control, avoiding conflicts with Hyprland Super keybindings.
+std::string evdev_to_qcode(uint32_t evdev_key, bool swap_ctrl_cmd = true);
 
 class RootlessCompositor {
 public:
@@ -47,7 +58,8 @@ public:
     RootlessCompositor(const RootlessCompositor&) = delete;
     RootlessCompositor& operator=(const RootlessCompositor&) = delete;
 
-    // Initializes D3D11 + DXGI + DirectComposition on the host GPU and starts the HWND message pump thread
+    // Initializes Wayland client + Vulkan swapchain presenter on the discrete GPU
+    // and starts the Wayland event-pump thread.
     bool start(InputCallbacks callbacks, std::string& err);
     void stop();
 
@@ -57,13 +69,13 @@ public:
     // Guest -> Host window lifecycle & frame submission
     bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title);
     bool destroy_window(uint64_t window_id);
-    // Supports full-frame or partial dirty-rect upload + DXGI Present1 damage tracking
+
+    // Supports full-frame or partial dirty-rect upload + Wayland surface buffer damage
     bool present_bgra_frame(uint64_t window_id, uint32_t width, uint32_t height,
                             uint32_t stride, const uint8_t* bgra_pixels,
                             uint32_t dirty_x = 0, uint32_t dirty_y = 0,
                             uint32_t dirty_w = 0, uint32_t dirty_h = 0);
 
-    // Benchmarks real DirectComposition hardware frame submission latency (microseconds)
     struct PerfMetrics {
         uint64_t frames = 0;
         double avg_us = 0.0;
@@ -75,8 +87,8 @@ public:
 
     std::vector<WindowSummary> list_windows() const;
 
-    // Groups the window on the taskbar with its app's shortcut (AppUserModelID) and sets its icon.
-    bool set_window_identity(uint64_t window_id, const std::string& app_user_model_id,
+    // Sets Wayland xdg_toplevel app_id (matching .desktop StartupWMClass) and xdg_toplevel_icon_v1 PNG icon.
+    bool set_window_identity(uint64_t window_id, const std::string& app_id,
                              const std::string& icon_path);
 
 private:

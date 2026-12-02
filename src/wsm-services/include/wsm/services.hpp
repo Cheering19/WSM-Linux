@@ -7,7 +7,7 @@
 
 namespace wsm::services {
 
-// Bidirectional Windows Clipboard Bridge
+// Bidirectional Wayland Clipboard Bridge (ext-data-control-v1 + wl-clipboard fallback)
 class ClipboardBridge {
 public:
     ClipboardBridge();
@@ -25,11 +25,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Low-Latency WASAPI Audio Output Bridge (CoreAudio PCM -> Windows WASAPI)
-class WasapiAudioBridge {
+// Low-Latency PipeWire / PulseAudio Output Bridge (CoreAudio float32 PCM -> Linux PipeWire)
+class AudioBridge {
 public:
-    WasapiAudioBridge();
-    ~WasapiAudioBridge();
+    AudioBridge();
+    ~AudioBridge();
 
     bool initialize(uint32_t sample_rate = 48000, uint16_t channels = 2);
     void shutdown();
@@ -42,11 +42,13 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+using WasapiAudioBridge = AudioBridge;
+
 // Shared Folder Security & Mapping Manager
 struct SharedFolderMapping {
     std::string id;
     std::string host_path;
-    std::string guest_mount; // e.g., /Volumes/WSM-Shared/<id>
+    std::string guest_mount; // e.g., /Volumes/WSML-Shared/<id>
     bool read_only = false;
 };
 
@@ -55,7 +57,6 @@ public:
     bool add_mapping(const SharedFolderMapping& mapping, std::string& err);
     bool remove_mapping(const std::string& id);
     std::vector<SharedFolderMapping> list() const;
-    // Validates that a relative guest path stays strictly inside the mapped host folder
     bool resolve_safe_host_path(const std::string& mapping_id, const std::string& rel_path, std::string& out_path) const;
 
 private:

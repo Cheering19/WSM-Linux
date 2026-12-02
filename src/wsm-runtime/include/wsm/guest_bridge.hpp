@@ -1,6 +1,6 @@
 #pragma once
-#include "wsm/protocol.hpp"
 #include "wsm/compositor.hpp"
+#include "wsm/protocol.hpp"
 #include "wsm/services.hpp"
 
 #include <atomic>
@@ -11,18 +11,12 @@
 
 namespace wsm::runtime {
 
-// Connects Windows host wsmd.exe to macOS guest wsm-guest-agent over TCP (virtio-net/vsock).
-// Dispatches guest WindowUpdated/WindowFrame/Clipboard/Audio frames to host subsystems
-// and forwards host input/clipboard events back to the guest.
 class GuestBridge {
 public:
     GuestBridge(compositor::RootlessCompositor& compositor,
                 services::ClipboardBridge& clipboard,
                 services::WasapiAudioBridge& audio);
     ~GuestBridge();
-
-    GuestBridge(const GuestBridge&) = delete;
-    GuestBridge& operator=(const GuestBridge&) = delete;
 
     void start(const std::string& host = "127.0.0.1", uint16_t port = 4445);
     void stop();
@@ -42,14 +36,13 @@ private:
 
     std::string host_ = "127.0.0.1";
     uint16_t port_ = 4445;
+    int sock_ = -1;
+    std::mutex send_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
+    std::atomic<uint32_t> seq_{1};
     std::atomic<uint64_t> frames_rx_{0};
     std::atomic<uint64_t> events_tx_{0};
-    std::atomic<uint32_t> seq_{1};
-
-    std::mutex send_mutex_;
-    uintptr_t sock_ = static_cast<uintptr_t>(~0ULL);
     std::thread thread_;
 };
 

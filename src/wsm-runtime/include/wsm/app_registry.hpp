@@ -14,34 +14,31 @@ enum class BinaryArch {
 };
 
 struct AppBundleInfo {
-    std::string id;                // CFBundleIdentifier or derived slug
-    std::string name;              // CFBundleDisplayName / CFBundleName
-    std::string version;           // CFBundleShortVersionString
-    std::string min_macos;         // LSMinimumSystemVersion
-    std::string bundle_path;       // Path to .app or Mach-O binary
-    std::string executable_path;   // Resolved Contents/MacOS/<exec>
-    std::string icon_path;         // Resolved Contents/Resources/<icon>.icns
+    std::string id;
+    std::string name;
+    std::string version;
+    std::string min_macos;
+    std::string bundle_path;
+    std::string executable_path;
+    std::string icon_path;
     BinaryArch arch = BinaryArch::Unknown;
     bool requires_arm64_translation = false;
 };
 
-// Parses Mach-O thin (MH_MAGIC_64) and fat (FAT_MAGIC / FAT_CIGAM) headers
 BinaryArch inspect_macho_architecture(const std::string& file_path);
 std::string arch_to_string(BinaryArch a);
-
-// Inspects a macOS .app bundle (Info.plist + Mach-O binary) or standalone Mach-O executable
 bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string& err);
 
 class AppRegistry {
 public:
-    explicit AppRegistry(std::string storage_file = wsm::core::resolve_wsm_root() + "\\runtime\\config\\apps.json");
+    explicit AppRegistry(std::string storage_file = wsm::core::resolve_wsm_root() + "/runtime/config/apps.json");
 
     bool load();
     bool save() const;
 
     bool register_app(const std::string& path, AppBundleInfo& out, std::string& err);
     bool remove_app(const std::string& id);
-    void upsert(const AppBundleInfo& info);   // add or replace by id (call save() after)
+    void upsert(const AppBundleInfo& info);
     std::vector<AppBundleInfo> list() const;
     bool find(const std::string& id, AppBundleInfo& out) const;
     std::string to_json() const;

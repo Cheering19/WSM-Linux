@@ -1,46 +1,74 @@
-#include "wsm/host_probe.hpp"
-#include "wsm/vm_manager.hpp"
-#include "wsm/paths.hpp"
-#include "wsm/qmp_unix.hpp"
-#include "wsm/compositor.hpp"
-#include "wsm/services.hpp"
+#include "wsm/app_installer.hpp"
 #include "wsm/app_registry.hpp"
+#include "wsm/compositor.hpp"
 #include "wsm/guest_bridge.hpp"
-#include "wsm/shell_integration.hpp"
+#include "wsm/host_probe.hpp"
+#include "wsm/paths.hpp"
 #include "wsm/protocol.hpp"
 #include "wsm/provisioner.hpp"
-#include "wsm/webdav_server.hpp"
+#include "wsm/qmp_unix.hpp"
 #include "wsm/runtime_host.hpp"
+#include "wsm/services.hpp"
+#include "wsm/shell_integration.hpp"
+#include "wsm/uninstaller.hpp"
+#include "wsm/vm_manager.hpp"
+#include "wsm/webdav_server.hpp"
 #include "wsm/window_streamer.hpp"
-#include "wsm/app_installer.hpp"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#include <winioctl.h>
-#include <commdlg.h>
-#include <shellapi.h>
-#include <tlhelp32.h>
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <atomic>
-#include <chrono>
 #include <cctype>
-#include <random>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-#pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "comdlg32.lib")
+namespace fs = std::filesystem;
 
 namespace {
+
+std::atomic<bool> g_running{true};
+// Set once removal of macOS support starts: background loops stand down and the API refuses
+// everything except the uninstall page and its status, so nothing can restart the runtime.
+std::atomic<bool> g_uninstalling{false};
+
+void signal_handler(int) {
+    g_running.store(false);
+}
+
+int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void sleep_ms(int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
 
 std::string read_file_text(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -50,9 +78,9 @@ std::string read_file_text(const std::string& path) {
     return ss.str();
 }
 
-std::string read_full_http_request(SOCKET client) {
-    DWORD timeout_ms = 2000;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+std::string read_full_http_request(int client) {
+    struct timeval tv{2, 0};
+    ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     std::string req;
     char buf[4096];
@@ -60,14 +88,14 @@ std::string read_full_http_request(SOCKET client) {
     size_t content_length = 0;
 
     while (req.size() < 262144) {
-        int n = recv(client, buf, sizeof(buf), 0);
+        ssize_t n = ::recv(client, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         req.append(buf, static_cast<size_t>(n));
 
         if (header_end == std::string::npos) {
             header_end = req.find("\r\n\r\n");
             if (header_end != std::string::npos) {
-                // Case-insensitive search for Content-Length
                 std::string lower = req.substr(0, header_end);
                 for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 auto cl_pos = lower.find("content-length:");
@@ -86,33 +114,89 @@ std::string read_full_http_request(SOCKET client) {
     return req;
 }
 
-std::string pick_macos_file_dialog() {
+std::string run_capture_stdout(const std::vector<std::string>& args, int* exit_code = nullptr) {
+    if (args.empty()) return {};
+    int pfd[2]{-1, -1};
+    if (::pipe2(pfd, O_CLOEXEC) != 0) return {};
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        return {};
+    }
+    if (pid == 0) {
+        ::close(pfd[0]);
+        int dn = ::open("/dev/null", O_RDONLY);
+        if (dn >= 0) { ::dup2(dn, STDIN_FILENO); ::close(dn); }
+        int err_dn = ::open("/dev/null", O_WRONLY);
+        if (err_dn >= 0) { ::dup2(err_dn, STDERR_FILENO); ::close(err_dn); }
+        ::dup2(pfd[1], STDOUT_FILENO);
+        ::close(pfd[1]);
+        std::vector<char*> cargs;
+        for (const auto& a : args) cargs.push_back(const_cast<char*>(a.c_str()));
+        cargs.push_back(nullptr);
+        ::execvp(cargs[0], cargs.data());
+        ::_exit(127);
+    }
+    ::close(pfd[1]);
     std::string out;
-    // Run GetOpenFileNameW on a dedicated STA thread so it never deadlocks wsmd's MTA thread
-    std::thread sta_dlg([&]() {
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        wchar_t file_buf[MAX_PATH * 4] = {};
-        HWND owner = FindWindowW(L"WsmNativeManagerWindow", nullptr);
-        if (owner) SetForegroundWindow(owner);
-        OPENFILENAMEW ofn{};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = owner;
-        ofn.lpstrFilter = L"macOS Apps & Installers (*.dmg;*.pkg;*.zip;*.gz;*.tgz;*.mpkg)\0*.dmg;*.pkg;*.zip;*.gz;*.tgz;*.mpkg\0All Files (*.*)\0*.*\0";
-        ofn.lpstrFile = file_buf;
-        ofn.nMaxFile = MAX_PATH * 4;
-        ofn.lpstrTitle = L"Select a macOS Application (.dmg, .pkg, .zip)";
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileNameW(&ofn)) {
-            int len = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, nullptr, 0, nullptr, nullptr);
-            if (len > 1) {
-                out.resize(static_cast<size_t>(len - 1));
-                WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, out.data(), len, nullptr, nullptr);
-            }
-        }
-        if (SUCCEEDED(hr)) CoUninitialize();
-    });
-    sta_dlg.join();
+    char buf[1024];
+    ssize_t n = 0;
+    while ((n = ::read(pfd[0], buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<size_t>(n));
+    }
+    ::close(pfd[0]);
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 127;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
     return out;
+}
+
+void spawn_double_fork(const std::vector<std::string>& args) {
+    if (args.empty()) return;
+    pid_t p1 = ::fork();
+    if (p1 == 0) {
+        ::setsid();
+        pid_t p2 = ::fork();
+        if (p2 == 0) {
+            int dn = ::open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                ::dup2(dn, STDIN_FILENO);
+                ::dup2(dn, STDOUT_FILENO);
+                ::dup2(dn, STDERR_FILENO);
+                ::close(dn);
+            }
+            std::vector<char*> cargs;
+            for (const auto& a : args) cargs.push_back(const_cast<char*>(a.c_str()));
+            cargs.push_back(nullptr);
+            ::execvp(cargs[0], cargs.data());
+            ::_exit(0);
+        }
+        ::_exit(0);
+    } else if (p1 > 0) {
+        int st = 0;
+        ::waitpid(p1, &st, 0);
+    }
+}
+
+// Opens native XDG Desktop Portal file chooser via wsmllaunch --pick-file (GtkFileChooserNative).
+std::string pick_macos_file_dialog() {
+    std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
+    if (::access(launcher.c_str(), X_OK) == 0) {
+        int rc = 1;
+        std::string out = run_capture_stdout({launcher, "--pick-file"}, &rc);
+        if (rc == 0 && !out.empty()) return out;
+        if (rc == 2) return {}; // user cancelled cleanly
+    }
+    int rc = 1;
+    std::string z = run_capture_stdout({
+        "zenity", "--file-selection",
+        "--title=Select a macOS Application (.dmg, .pkg, .zip, .app)",
+        "--file-filter=macOS Apps & Installers | *.dmg *.pkg *.mpkg *.zip *.tgz *.tar.gz *.app",
+        "--file-filter=All Files | *"
+    }, &rc);
+    return (rc == 0) ? z : std::string{};
 }
 
 std::string extract_http_body(const std::string& req) {
@@ -121,11 +205,61 @@ std::string extract_http_body(const std::string& req) {
     return req.substr(pos + 4);
 }
 
-std::atomic<bool> g_running{true};
+// Case-insensitive header lookup in the raw request head; empty when absent.
+std::string http_header(const std::string& req, const std::string& name) {
+    auto end = req.find("\r\n\r\n");
+    std::istringstream in(req.substr(0, end));
+    std::string line;
+    std::getline(in, line);  // request line
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto colon = line.find(':');
+        if (colon == std::string::npos || colon != name.size()) continue;
+        bool same = true;
+        for (size_t i = 0; i < colon && same; ++i)
+            same = std::tolower(static_cast<unsigned char>(line[i])) == std::tolower(static_cast<unsigned char>(name[i]));
+        if (!same) continue;
+        std::string v = line.substr(colon + 1);
+        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+        return v;
+    }
+    return {};
+}
 
-BOOL WINAPI console_ctrl_handler(DWORD) {
-    g_running.store(false);
-    return TRUE;
+// The API listens on loopback, but any web page in the user's browser can still send requests
+// to it, and DNS rebinding can make them look same-origin. State-changing requests are only
+// accepted from the WSML UI itself (same origin) or from local tools that send no Origin.
+bool request_from_this_app(const std::string& req) {
+    std::string host = http_header(req, "Host");
+    if (!host.empty() && host != "127.0.0.1" && host != "127.0.0.1:17421" &&
+        host != "localhost" && host != "localhost:17421") return false;
+    std::string origin = http_header(req, "Origin");
+    if (origin.empty()) return true;
+    return origin == "http://127.0.0.1:17421" || origin == "http://localhost:17421";
+}
+
+std::string json_string_field(const std::string& body, const std::string& key) {
+    auto k = body.find("\"" + key + "\"");
+    if (k == std::string::npos) return {};
+    auto colon = body.find(':', k + key.size() + 2);
+    if (colon == std::string::npos) return {};
+    auto q1 = body.find('"', colon + 1);
+    if (q1 == std::string::npos) return {};
+    auto q2 = body.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    return body.substr(q1 + 1, q2 - q1 - 1);
+}
+
+bool json_bool_field(const std::string& body, const std::string& key, bool fallback) {
+    auto k = body.find("\"" + key + "\"");
+    if (k == std::string::npos) return fallback;
+    auto colon = body.find(':', k + key.size() + 2);
+    if (colon == std::string::npos) return fallback;
+    auto v = body.find_first_not_of(" \t", colon + 1);
+    if (v == std::string::npos) return fallback;
+    if (body.compare(v, 4, "true") == 0) return true;
+    if (body.compare(v, 5, "false") == 0) return false;
+    return fallback;
 }
 
 std::string http_response(int code, const std::string& status, const std::string& body,
@@ -133,9 +267,6 @@ std::string http_response(int code, const std::string& status, const std::string
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
@@ -145,92 +276,18 @@ std::string http_response(int code, const std::string& status, const std::string
 std::string url_decode(const std::string& s) {
     std::string out;
     for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size()) { out.push_back(static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16))); i += 2; }
-        else if (s[i] == '+') out.push_back(' ');
-        else out.push_back(s[i]);
+        if (s[i] == '%' && i + 2 < s.size() &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            out.push_back(static_cast<char>(std::stoi(s.substr(i + 1, 2), nullptr, 16)));
+            i += 2;
+        } else if (s[i] == '+') {
+            out.push_back(' ');
+        } else {
+            out.push_back(s[i]);
+        }
     }
     return out;
-}
-
-// The app's icon as PNG: the PNG payload stored inside the .ico written at import time.
-std::string icon_png_cached(const std::string& root, const wsm::runtime::AppBundleInfo& info) {
-    std::string ico = root + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-    if (!std::filesystem::exists(ico) && !info.icon_path.empty())
-        wsm::runtime::convert_icns_to_ico(info.icon_path, ico);
-    std::ifstream f(ico, std::ios::binary);
-    if (!f) return {};
-    std::string d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    auto p = d.find("\x89PNG");
-    return p == std::string::npos ? std::string{} : d.substr(p);
-}
-
-// Collects logs into %USERPROFILE%\Desktop\WSM-diagnostics-<time>.txt with the user name redacted.
-bool export_diagnostics(const std::string& root, std::string& out_path) {
-    namespace fs = std::filesystem;
-    char user[256] = {}; DWORD n = sizeof(user); GetUserNameA(user, &n);
-    char prof[MAX_PATH] = {}; GetEnvironmentVariableA("USERPROFILE", prof, MAX_PATH);
-    auto redact = [&](std::string s) {
-        for (const std::string& needle : {std::string(prof), std::string(user)}) {
-            if (needle.size() < 2) continue;
-            for (size_t p; (p = s.find(needle)) != std::string::npos;) s.replace(p, needle.size(), "<redacted>");
-        }
-        return s;
-    };
-    auto tail = [](const fs::path& p, size_t max) {
-        std::ifstream f(p, std::ios::binary);
-        if (!f) return std::string("(missing)\n");
-        std::string d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        return d.size() > max ? d.substr(d.size() - max) : d;
-    };
-    std::ostringstream r;
-    r << "WSM diagnostic report\n\n";
-    MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
-    r << "Host RAM: " << (ms.ullTotalPhys >> 20) << " MiB total, " << (ms.ullAvailPhys >> 20) << " MiB free\n";
-    fs::path vmdir = fs::path(root) / "runtime" / "reims-ctl" / "vms" / "wsm-default";
-    r << "\n== vm.toml ==\n" << tail(vmdir / "vm.toml", 8192);
-    r << "\n== runtime log (tail) ==\n" << tail(vmdir / "logs" / "qemu.log", 64 * 1024);
-    r << "\n== daemon runtime log (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-qemu.log", 32 * 1024);
-    r << "\n== serial (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-serial.log", 16 * 1024);
-    r << "\n== apps.json ==\n" << tail(fs::path(root) / "runtime" / "config" / "apps.json", 32 * 1024);
-    char stamp[32]; SYSTEMTIME st; GetLocalTime(&st);
-    snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    fs::path out = fs::path(prof) / "Desktop" / (std::string("WSM-diagnostics-") + stamp + ".txt");
-    std::ofstream o(out, std::ios::binary);
-    if (!o) return false;
-    o << redact(r.str());
-    out_path = out.string();
-    return true;
-}
-
-// The macOS runtime must stay invisible: any top-level window owned by a QEMU process is hidden.
-void hide_runtime_windows_once() {
-    std::vector<DWORD> pids;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    if (Process32FirstW(snap, &pe)) do {
-        if (_wcsicmp(pe.szExeFile, L"qemu-system-x86_64.exe") == 0) pids.push_back(pe.th32ProcessID);
-    } while (Process32NextW(snap, &pe));
-    CloseHandle(snap);
-    if (pids.empty()) return;
-    EnumWindows([](HWND h, LPARAM l) -> BOOL {
-        auto* v = reinterpret_cast<std::vector<DWORD>*>(l);
-        DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
-        // SW_HIDE would stall reims-vgpu's swapchain and freeze the guest's display, so the window
-        // stays rendered but off-screen, out of the taskbar and Alt+Tab, and click-through.
-        for (DWORD p : *v) if (p == pid) {
-            wchar_t cls[64]{}; GetClassNameW(h, cls, 64);
-            if (wcscmp(cls, L"IME") == 0 || wcscmp(cls, L"MSCTFIME UI") == 0) continue;
-            RECT r{}; GetWindowRect(h, &r);
-            LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            if ((ex & WS_EX_TOOLWINDOW) && r.left <= -30000) continue;  // already parked
-            ex = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) & ~WS_EX_APPWINDOW;
-            SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
-            SetWindowPos(h, HWND_BOTTOM, -32000, -32000, r.right - r.left, r.bottom - r.top,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        }
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&pids));
 }
 
 std::string json_escape_str(const std::string& s) {
@@ -251,13 +308,122 @@ std::string json_escape_str(const std::string& s) {
     return out;
 }
 
+// Returns PNG bytes for a registered app's icon.
+std::string icon_png_cached(const std::string& root, const wsm::runtime::AppBundleInfo& info) {
+    std::error_code ec;
+    std::string png_file = root + "/runtime/apps/icons/" + info.id + ".png";
+    if (fs::exists(png_file, ec)) {
+        return read_file_text(png_file);
+    }
+    if (!info.icon_path.empty() && fs::exists(info.icon_path, ec)) {
+        if (fs::path(info.icon_path).extension() == ".png") {
+            fs::create_directories(root + "/runtime/apps/icons", ec);
+            fs::copy_file(info.icon_path, png_file, fs::copy_options::overwrite_existing, ec);
+            return read_file_text(info.icon_path);
+        }
+        if (wsm::runtime::extract_icns_png(info.icon_path, png_file)) {
+            return read_file_text(png_file);
+        }
+    }
+    std::string ico = root + "/runtime/apps/icons/" + info.id + ".ico";
+    if (!fs::exists(ico, ec) && !info.icon_path.empty()) {
+        wsm::runtime::convert_icns_to_ico(info.icon_path, ico);
+    }
+    std::string d = read_file_text(ico);
+    auto p = d.find("\x89PNG");
+    return p == std::string::npos ? std::string{} : d.substr(p);
+}
+
+void read_host_mem_mb(uint64_t& total_mb, uint64_t& avail_mb) {
+    total_mb = 0;
+    avail_mb = 0;
+    std::ifstream mem("/proc/meminfo");
+    std::string key;
+    uint64_t val = 0;
+    while (mem >> key >> val) {
+        if (key == "MemTotal:") total_mb = val / 1024ULL;
+        else if (key == "MemAvailable:") avail_mb = val / 1024ULL;
+        std::string rest;
+        std::getline(mem, rest);
+    }
+}
+
+// Collects logs into ~/Downloads/WSML-diagnostics-<stamp>.txt with username & $HOME redacted.
+bool export_diagnostics(const std::string& root, std::string& out_path) {
+    std::string home = wsm::core::home_dir();
+    std::string user = wsm::core::env_str("USER");
+    if (user.empty()) {
+        if (struct passwd* pw = ::getpwuid(::getuid())) user = pw->pw_name ? pw->pw_name : "";
+    }
+
+    auto redact = [&](std::string s) {
+        std::error_code ec;
+        std::string canon_home = fs::weakly_canonical(home, ec).string();
+        for (const std::string& needle : {canon_home, home, user}) {
+            if (needle.size() < 2) continue;
+            for (size_t p; (p = s.find(needle)) != std::string::npos;) {
+                s.replace(p, needle.size(), "<redacted>");
+            }
+        }
+        return s;
+    };
+
+    auto tail = [](const fs::path& p, size_t max) {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return std::string("(missing)\n");
+        std::string d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return d.size() > max ? d.substr(d.size() - max) : d;
+    };
+
+    uint64_t total_mb = 0, avail_mb = 0;
+    read_host_mem_mb(total_mb, avail_mb);
+    auto rep = wsm::core::probe_host_system(root);
+
+    std::ostringstream r;
+    r << "WSML (Subsystem for macOS on Linux) diagnostic report\n\n";
+    r << "OS:     " << rep.os_version << " (" << rep.kernel_release << ")\n";
+    r << "Desktop:" << rep.desktop_session << (rep.hyprland_active ? " [Hyprland]" : "") << "\n";
+    r << "CPU:    " << rep.cpu_name << " (" << rep.logical_cpus << " threads)\n";
+    r << "GPU:    " << rep.primary_gpu.name << " (Vulkan "
+      << rep.primary_gpu.vulkan_api_major << "." << rep.primary_gpu.vulkan_api_minor << ")\n";
+    r << "KVM:    verified=" << (rep.kvm.partition_create_verified ? "yes" : "no")
+      << " udmabuf=" << (rep.kvm.udmabuf_accessible ? "yes" : "no")
+      << " max_map_count=" << rep.kvm.vm_max_map_count << "\n";
+    r << "RAM:    " << total_mb << " MiB total, " << avail_mb << " MiB available\n";
+
+    fs::path vmdir = fs::path(root) / "runtime" / "reims-ctl" / "vms" / "wsm-default";
+    r << "\n== vm.toml ==\n" << tail(vmdir / "vm.toml", 8192);
+    r << "\n== qemu.log (tail) ==\n" << tail(vmdir / "logs" / "qemu.log", 64 * 1024);
+    r << "\n== runtime.log (tail) ==\n" << tail(fs::path(root) / "logs" / "runtime.log", 32 * 1024);
+    r << "\n== provision.log (tail) ==\n" << tail(fs::path(root) / "logs" / "provision.log", 32 * 1024);
+    r << "\n== apps.json ==\n" << tail(fs::path(root) / "runtime" / "config" / "apps.json", 32 * 1024);
+
+    time_t now_t = ::time(nullptr);
+    struct tm lt{};
+    ::localtime_r(&now_t, &lt);
+    char stamp[32];
+    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d",
+                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday,
+                  lt.tm_hour, lt.tm_min, lt.tm_sec);
+
+    std::error_code ec;
+    fs::path dir = fs::path(home) / "Downloads";
+    if (!fs::is_directory(dir, ec)) dir = fs::path(home);
+    fs::path out = dir / (std::string("WSML-diagnostics-") + stamp + ".txt");
+    std::ofstream o(out, std::ios::binary | std::ios::trunc);
+    if (!o) return false;
+    o << redact(r.str());
+    out_path = out.string();
+    return true;
+}
+
 struct ProvisionState {
     std::mutex mutex;
     bool running = false;
     std::string stage = "idle";
     int percent = 0;
     int exit_code = 0;
-    HANDLE proc = nullptr;
+    pid_t pid = -1;
     std::vector<std::string> logs;
 
     void append_log(const std::string& line) {
@@ -265,21 +431,20 @@ struct ProvisionState {
         logs.push_back(line);
         if (logs.size() > 250) logs.erase(logs.begin());
 
-        // Infer real progress stage from reims-ctl / deploy-agent output
         if (line.find("download") != std::string::npos || line.find("Download") != std::string::npos || line.find("Fetching") != std::string::npos) {
             stage = "Downloading macOS installer from Apple...";
             if (percent < 35) percent = 35;
         } else if (line.find("OpenCore") != std::string::npos || line.find("opencore") != std::string::npos) {
-            stage = "Configuring OpenCore & reims-vgpu Metal drivers...";
+            stage = "Configuring OpenCore & reims-vgpu Metal-on-Vulkan drivers...";
             if (percent < 65) percent = 65;
         } else if (line.find("disk") != std::string::npos || line.find("qcow2") != std::string::npos || line.find("Creating") != std::string::npos) {
             stage = "Allocating APFS virtual disk on " + wsm::core::resolve_wsm_root() + "...";
             if (percent < 80) percent = 80;
         } else if (line.find("Starting") != std::string::npos || line.find("QEMU") != std::string::npos) {
-            stage = "Booting WHPX macOS environment...";
+            stage = "Booting KVM macOS environment...";
             if (percent < 92) percent = 92;
         } else if (line.find("Guest agent deployed") != std::string::npos) {
-            stage = "WSM Guest Agent installed and running";
+            stage = "WSML Guest Agent installed and running";
             percent = 100;
         }
     }
@@ -293,46 +458,58 @@ struct ProvisionState {
         percent = 10;
         exit_code = 0;
 
-        SECURITY_ATTRIBUTES sa{};
-        sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
-        HANDLE hRead = nullptr, hWrite = nullptr;
-        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        int pfd[2]{-1, -1};
+        if (::pipe2(pfd, O_CLOEXEC) != 0) {
             running = false;
             stage = "Failed to create output pipe";
             return false;
         }
-        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
-        SetEnvironmentVariableA("XDG_DATA_HOME", (wsm::core::resolve_wsm_root() + "\\runtime").c_str());
-        SetEnvironmentVariableA("XDG_CACHE_HOME", (wsm::core::resolve_wsm_root() + "\\cache").c_str());
+        std::string root = wsm::core::resolve_wsm_root();
+        wsm::runtime::RuntimeHost::ensure_reims_layout(root);
 
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdOutput = hWrite;
-        si.hStdError = hWrite;
-        PROCESS_INFORMATION pi{};
-
-        std::string mutable_cmd = cmdline;
-        BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
-                                 CREATE_NO_WINDOW, nullptr, (wsm::core::resolve_wsm_root() + "\\runtime").c_str(), &si, &pi);
-        CloseHandle(hWrite);
-        if (!ok) {
-            CloseHandle(hRead);
+        pid_t child = ::fork();
+        if (child < 0) {
+            ::close(pfd[0]);
+            ::close(pfd[1]);
             running = false;
-            stage = "Failed to launch provisioning process";
+            stage = "Failed to launch process";
             return false;
         }
-        CloseHandle(pi.hThread);
-        proc = pi.hProcess;
+        if (child == 0) {
+            ::setsid();
+            ::close(pfd[0]);
+            int dn = ::open("/dev/null", O_RDONLY);
+            if (dn >= 0) { ::dup2(dn, STDIN_FILENO); ::close(dn); }
+            ::dup2(pfd[1], STDOUT_FILENO);
+            ::dup2(pfd[1], STDERR_FILENO);
+            ::close(pfd[1]);
 
-        std::thread([this, hRead, hProc = pi.hProcess]() {
+            ::setenv("XDG_DATA_HOME", (root + "/runtime").c_str(), 1);
+            ::setenv("XDG_CACHE_HOME", (root + "/cache").c_str(), 1);
+            ::setenv("REIMS_CTL_DATA_DIR", (root + "/runtime/reims-ctl").c_str(), 1);
+            ::setenv("REIMS_CTL_CONFIG_DIR", (root + "/runtime/reims-ctl-config").c_str(), 1);
+            std::string util_bin = wsm::core::resolve_internal_bin("reims-util");
+            if (::access(util_bin.c_str(), X_OK) == 0) ::setenv("REIMS_CTL_UTIL", util_bin.c_str(), 1);
+
+            std::error_code ec;
+            fs::create_directories(root + "/runtime", ec);
+            if (::chdir((root + "/runtime").c_str()) != 0) {}
+
+            ::execl("/bin/sh", "sh", "-c", cmdline.c_str(), static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+
+        ::close(pfd[1]);
+        pid = child;
+        int read_fd = pfd[0];
+
+        std::thread([this, read_fd, child]() {
             char buf[512];
-            DWORD read = 0;
+            ssize_t n = 0;
             std::string partial;
-            while (ReadFile(hRead, buf, sizeof(buf) - 1, &read, nullptr) && read > 0) {
-                buf[read] = '\0';
+            while ((n = ::read(read_fd, buf, sizeof(buf) - 1)) > 0) {
+                buf[n] = '\0';
                 partial += buf;
                 size_t pos = 0;
                 while ((pos = partial.find('\n')) != std::string::npos) {
@@ -343,16 +520,15 @@ struct ProvisionState {
                 }
             }
             if (!partial.empty()) append_log(partial);
-            CloseHandle(hRead);
+            ::close(read_fd);
 
-            WaitForSingleObject(hProc, INFINITE);
-            DWORD code = 0;
-            GetExitCodeProcess(hProc, &code);
-            CloseHandle(hProc);
+            int st = 0;
+            ::waitpid(child, &st, 0);
+            int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 
             std::lock_guard<std::mutex> lk(mutex);
-            proc = nullptr;
-            exit_code = static_cast<int>(code);
+            pid = -1;
+            exit_code = code;
             running = false;
             if (code == 0) {
                 percent = 100;
@@ -366,21 +542,28 @@ struct ProvisionState {
 
     void cancel() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (proc) {
-            TerminateProcess(proc, 1);
+        if (pid > 0) {
+            if (::kill(-pid, SIGTERM) != 0) ::kill(pid, SIGTERM);
         }
     }
 
     std::string to_json() {
         std::lock_guard<std::mutex> lock(mutex);
+        std::string root = wsm::core::resolve_wsm_root();
+        std::string rctl = wsm::core::resolve_internal_bin("reims-ctl");
+        std::string qbin = wsm::core::resolve_bundled_qemu_dir() + "/bin/qemu-system-x86_64";
+        bool rctl_ok = (::access(rctl.c_str(), X_OK) == 0);
+        bool qemu_ok = (::access(qbin.c_str(), X_OK) == 0);
+        bool vm_ok = fs::exists(root + "/runtime/reims-ctl/vms/wsm-default/vm.toml");
+
         std::ostringstream oss;
         oss << "{\"running\":" << (running ? "true" : "false")
             << ",\"stage\":\"" << json_escape_str(stage) << "\""
             << ",\"percent\":" << percent
             << ",\"exit_code\":" << exit_code
-            << ",\"reims_ctl_ready\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\cache\\cargo\\bin\\reims-ctl.exe") ? "true" : "false")
-            << ",\"qemu_ready\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe") ? "true" : "false")
-            << ",\"vm_exists\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\vm.toml") ? "true" : "false")
+            << ",\"reims_ctl_ready\":" << (rctl_ok ? "true" : "false")
+            << ",\"qemu_ready\":" << (qemu_ok ? "true" : "false")
+            << ",\"vm_exists\":" << (vm_ok ? "true" : "false")
             << ",\"logs\":[";
         for (size_t i = 0; i < logs.size(); ++i) {
             oss << "\"" << json_escape_str(logs[i]) << "\"" << (i + 1 < logs.size() ? "," : "");
@@ -405,64 +588,112 @@ std::string vm_state_to_string(wsm::core::VmState s) {
     return "unknown";
 }
 
-} // namespace
+struct StorageInfo {
+    std::string drive;
+    std::string bus = "other";
+    bool spinning = false;
+    bool removable = false;
+};
 
-// What kind of drive holds the runtime. macOS reads its disk constantly; on a spinning or USB
-// disk everything (boot, app launch, even drawing) waits on it, so WSM says so.
-struct StorageInfo { std::string bus; bool spinning = false; bool removable = false; };
 StorageInfo probe_storage(const std::string& path) {
     StorageInfo out;
-    if (path.size() < 2 || path[1] != ':') return out;
-    std::string dev = std::string("\\\\.\\") + path.substr(0, 2);
-    HANDLE h = CreateFileA(dev.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return out;
-    DWORD got = 0;
-    STORAGE_PROPERTY_QUERY q{};
-    q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
-    std::vector<uint8_t> buf(1024);
-    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
-        auto* d = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buf.data());
-        out.removable = d->RemovableMedia != 0;
-        switch (d->BusType) {
-            case BusTypeUsb: out.bus = "usb"; break;
-            case BusTypeNvme: out.bus = "nvme"; break;
-            case BusTypeSata: case BusTypeAta: out.bus = "sata"; break;
-            default: out.bus = "other"; break;
+    std::error_code ec;
+    fs::path target = path;
+    while (!target.empty() && !fs::exists(target, ec)) {
+        if (target == target.parent_path()) break;
+        target = target.parent_path();
+    }
+    fs::path canon = fs::weakly_canonical(target, ec);
+    if (!ec && !canon.empty()) target = canon;
+
+    struct stat st{};
+    if (::stat(target.c_str(), &st) != 0) {
+        out.drive = target.string();
+        return out;
+    }
+
+    unsigned int maj = major(st.st_dev);
+    unsigned int min = minor(st.st_dev);
+    std::string sys_dev = "/sys/dev/block/" + std::to_string(maj) + ":" + std::to_string(min);
+    char link_buf[4096]{};
+    ssize_t ln = ::readlink(sys_dev.c_str(), link_buf, sizeof(link_buf) - 1);
+    std::string block_name;
+    std::string sys_link;
+    if (ln > 0) {
+        link_buf[ln] = '\0';
+        sys_link = link_buf;
+        fs::path lp(sys_link);
+        block_name = lp.filename().string();
+        // If partition (contains 'partition' file in sys_dev), parent directory is the whole disk
+        if (fs::exists(sys_dev + "/partition", ec)) {
+            block_name = lp.parent_path().filename().string();
+        }
+        // If device-mapper (dm-*), check slaves/ for underlying nvme/sd disk
+        if (block_name.rfind("dm-", 0) == 0 && fs::is_directory(sys_dev + "/slaves", ec)) {
+            for (const auto& sl : fs::directory_iterator(sys_dev + "/slaves", ec)) {
+                std::string sname = sl.path().filename().string();
+                if (sname.rfind("nvme", 0) == 0 && sname.find('p') != std::string::npos) {
+                    auto ppos = sname.rfind('p');
+                    if (ppos > 4) sname = sname.substr(0, ppos);
+                } else {
+                    while (!sname.empty() && std::isdigit(static_cast<unsigned char>(sname.back()))) sname.pop_back();
+                }
+                if (!sname.empty()) { block_name = sname; break; }
+            }
         }
     }
-    q.PropertyId = StorageDeviceSeekPenaltyProperty;
-    DEVICE_SEEK_PENALTY_DESCRIPTOR sp{};
-    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &sp, sizeof(sp), &got, nullptr))
-        out.spinning = sp.IncursSeekPenalty != 0;
-    CloseHandle(h);
+
+    // Find mount point from /proc/mounts for clean user display
+    std::ifstream mounts("/proc/mounts");
+    std::string m_dev, m_pt, m_rest;
+    std::string best_mp = "/";
+    std::string best_dev;
+    std::string tstr = target.string();
+    while (mounts >> m_dev >> m_pt) {
+        std::getline(mounts, m_rest);
+        if (tstr == m_pt || (m_pt != "/" && tstr.rfind(m_pt + "/", 0) == 0) || m_pt == "/") {
+            if (m_pt.size() >= best_mp.size()) {
+                best_mp = m_pt;
+                best_dev = m_dev;
+            }
+        }
+    }
+
+    if (block_name.empty() && best_dev.rfind("/dev/", 0) == 0) {
+        std::string bn = best_dev.substr(5);
+        if (bn.rfind("nvme", 0) == 0) {
+            auto ppos = bn.rfind('p');
+            if (ppos != std::string::npos && ppos > 4) bn = bn.substr(0, ppos);
+        } else {
+            while (!bn.empty() && std::isdigit(static_cast<unsigned char>(bn.back()))) bn.pop_back();
+        }
+        block_name = bn;
+    }
+
+    out.drive = !best_dev.empty() && best_dev.rfind("/dev/", 0) == 0 ? best_dev : best_mp;
+    if (!block_name.empty()) {
+        std::string sb = "/sys/block/" + block_name;
+        int rot = 0, rem = 0;
+        std::ifstream(sb + "/queue/rotational") >> rot;
+        std::ifstream(sb + "/removable") >> rem;
+        out.spinning = (rot != 0);
+        out.removable = (rem != 0);
+
+        char sb_link[4096]{};
+        ssize_t sbl = ::readlink(sb.c_str(), sb_link, sizeof(sb_link) - 1);
+        std::string sbp = sbl > 0 ? std::string(sb_link, static_cast<size_t>(sbl)) : sys_link;
+        if (block_name.rfind("nvme", 0) == 0 || sbp.find("/nvme/") != std::string::npos) out.bus = "nvme";
+        else if (sbp.find("/usb") != std::string::npos) out.bus = "usb";
+        else if (block_name.rfind("sd", 0) == 0 || sbp.find("/ata") != std::string::npos) out.bus = "sata";
+    }
     return out;
 }
 
-struct WindowStreamerHook { wsm::runtime::WindowStreamer* streamer; wsm::runtime::RuntimeHost* runtime; };
-WindowStreamerHook* g_end_hook = nullptr;
-
-LRESULT CALLBACK end_session_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_QUERYENDSESSION) {
-        ShutdownBlockReasonCreate(h, L"Closing your Mac apps safely");
-        return TRUE;
-    }
-    if (msg == WM_ENDSESSION && wp && g_end_hook) {
-        auto st = g_end_hook->runtime->status().state;
-        if (st == wsm::runtime::RtState::Paused) { std::string e; g_end_hook->runtime->resume(e); Sleep(1500); }
-        if (st == wsm::runtime::RtState::Running || st == wsm::runtime::RtState::Paused) {
-            g_end_hook->streamer->quick("sync; sudo shutdown -h now", nullptr, 8000);
-            for (int i = 0; i < 90 && g_end_hook->runtime->status().pid; ++i) Sleep(500);   // up to 45 s
-        }
-        ShutdownBlockReasonDestroy(h);
-        return 0;
-    }
-    return DefWindowProcW(h, msg, wp, lp);
-}
-
-// cpus and memory (MB) of the runtime, as reims-ctl will start it.
-std::pair<int, int> runtime_size() {
-    int cpus = 4, mem = 4096;
-    std::ifstream f(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\vm.toml");
+std::pair<int, int> runtime_size(const std::string& root) {
+    uint32_t rec_cpus = 4, rec_mem = 4096;
+    wsm::core::compute_recommended_guest_resources(rec_cpus, rec_mem);
+    int cpus = static_cast<int>(rec_cpus), mem = static_cast<int>(rec_mem);
+    std::ifstream f(root + "/runtime/reims-ctl/vms/wsm-default/vm.toml");
     std::string line;
     while (std::getline(f, line)) {
         if (line.rfind("cpus = ", 0) == 0) cpus = std::atoi(line.c_str() + 7);
@@ -471,24 +702,71 @@ std::pair<int, int> runtime_size() {
     return {cpus, mem};
 }
 
-int main() {
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::cerr << "[wsmd] WSAStartup failed\n";
-        return 1;
+std::string read_omarchy_theme_json() {
+    std::string accent;
+    std::string colors_path = wsm::core::home_dir() + "/.local/state/omarchy/current/theme/colors.toml";
+    if (!fs::exists(colors_path)) {
+        colors_path = wsm::core::xdg_config_home() + "/omarchy/current/theme/colors.toml";
+    }
+    std::ifstream f(colors_path);
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("accent", 0) == 0) {
+            auto q1 = line.find('"');
+            auto q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos) {
+                accent = line.substr(q1 + 1, q2 - q1 - 1);
+                break;
+            }
+        }
     }
 
+    int rounding = -1;
+    if (!wsm::core::env_str("HYPRLAND_INSTANCE_SIGNATURE").empty()) {
+        int rc = 1;
+        std::string hj = run_capture_stdout({"hyprctl", "getoption", "decoration:rounding", "-j"}, &rc);
+        if (rc == 0) {
+            auto ip = hj.find("\"int\":");
+            if (ip != std::string::npos) rounding = std::atoi(hj.c_str() + ip + 6);
+        }
+    }
+
+    std::ostringstream o;
+    o << "{\"omarchy\":" << (!accent.empty() ? "true" : "false")
+      << ",\"accent\":\"" << json_escape_str(accent) << "\""
+      << ",\"rounding\":" << rounding << "}";
+    return o.str();
+}
+
+void apply_hyprland_mode_live(bool tiling) {
+    if (wsm::core::env_str("HYPRLAND_INSTANCE_SIGNATURE").empty()) return;
+    std::string lua = tiling
+        ? "if hl and hl.window_rule then hl.window_rule { name = 'wsml-mac-apps', match = { class = '^wsml\\\\.app\\\\..*' }, float = false, no_blur = true, opaque = false } end"
+        : "if hl and hl.window_rule then hl.window_rule { name = 'wsml-mac-apps', match = { class = '^wsml\\\\.app\\\\..*' }, float = true, border_size = 0, no_blur = true, opaque = false } end";
+    run_capture_stdout({"hyprctl", "eval", lua});
+}
+
+} // namespace
+
+int main() {
+    ::signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa{};
+    sa.sa_handler = signal_handler;
+    ::sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+
     const std::string wsm_root = wsm::core::resolve_wsm_root();
-    const std::string ui_dir = std::filesystem::exists(wsm_root + "\\src\\wsm-manager\\index.html")
-        ? (wsm_root + "\\src\\wsm-manager")
-        : (wsm_root + "\\ui");
+    const std::string ui_dir = wsm::core::resolve_ui_dir();
+    std::error_code init_ec;
+    fs::create_directories(wsm_root + "/runtime/config", init_ec);
+    fs::create_directories(wsm_root + "/fs", init_ec);
 
     wsm::core::VmManager vm;
     wsm::core::VmConfig vm_cfg;
     wsm::core::compute_recommended_guest_resources(vm_cfg.vcpus, vm_cfg.ram_mb);
-    vm_cfg.shared_dir = wsm_root + "\\fs";
+    vm_cfg.shared_dir = wsm_root + "/fs";
+
     ProvisionState provision;
     wsm::runtime::Provisioner provisioner(wsm_root);
     wsm::runtime::RuntimeHost runtime(wsm_root);
@@ -496,13 +774,12 @@ int main() {
     wsm::services::ClipboardBridge clipboard;
     wsm::services::WasapiAudioBridge audio;
     wsm::services::SharedFolderManager shared_folders;
-    wsm::runtime::AppRegistry apps(wsm_root + "\\runtime\\config\\apps.json");
+    wsm::runtime::AppRegistry apps(wsm_root + "/runtime/config/apps.json");
     apps.load();
 
     wsm::runtime::GuestBridge guest_bridge(compositor, clipboard, audio);
-    // Mac app windows on the Windows desktop (window list over SSH, pixels and input over QMP).
     wsm::runtime::WindowStreamer streamer(compositor, wsm_root);
-    std::mutex apps_mu;  // the registry is shared by HTTP requests and the installer thread
+    std::mutex apps_mu;
     wsm::runtime::AppInstaller installer(wsm_root, runtime, streamer, apps, apps_mu);
 
     wsm::compositor::InputCallbacks input_cbs{};
@@ -526,27 +803,21 @@ int main() {
         if (streamer.on_window_action(ev)) return;
         guest_bridge.send_frame(wsm::proto::Channel::Window, wsm::proto::MsgType::WindowAction, &ev, sizeof(ev));
     };
-
     input_cbs.hit_caption = [&](uint64_t id, int x, int y) { return streamer.hit_caption(id, x, y); };
 
     std::string err;
     if (compositor.start(input_cbs, err)) {
-        std::cout << "[wsmd] DirectComposition compositor ready on " << compositor.gpu_adapter_name() << "\n";
+        std::cout << "[wsmld] Wayland + Vulkan compositor ready on " << compositor.gpu_adapter_name() << "\n";
     } else {
-        std::cerr << "[wsmd] Compositor warning: " << err << "\n";
+        std::cerr << "[wsmld] Compositor warning: " << err << "\n";
     }
 
-    // Shared clipboard: Windows <-> the Mac apps (text).
     clipboard.start([&](const std::string& text) { streamer.set_guest_clipboard(text); });
     streamer.set_on_guest_clipboard([&](const std::string& text) { clipboard.set_host_text(text); });
-
-    // (The old in-guest agent bridge isn't started: windows, input and launching go through the
-    // streamer, and nothing listens on the agent port, so it only spun reconnecting.)
     streamer.start();
 
-    // The Windows drives in macOS (~/Windows/C, ~/Windows/D ...), like WSL's /mnt/c. A random
-    // token, made once per PC, is the only way in; off when runtime\config\share-off exists.
-    const std::string share_token_file = wsm_root + "\\runtime\\config\\share-token";
+    // Host files shared into macOS at ~/Linux (and ~/Windows symlink) via localhost WebDAV.
+    const std::string share_token_file = wsm_root + "/runtime/config/share-token";
     std::string share_token;
     {
         std::ifstream in(share_token_file);
@@ -558,59 +829,67 @@ int main() {
             static const char* hex = "0123456789abcdef";
             share_token.clear();
             for (int i = 0; i < 32; ++i) share_token.push_back(hex[rd() % 16]);
-            std::filesystem::create_directories(wsm_root + "\\runtime\\config");
             std::ofstream(share_token_file, std::ios::trunc) << share_token << "\n";
+            ::chmod(share_token_file.c_str(), 0600);
         }
     }
     wsm::runtime::WebDavServer share(17422, share_token);
-    const std::string share_off_file = wsm_root + "\\runtime\\config\\share-off";
+    const std::string share_off_file = wsm_root + "/runtime/config/share-off";
     {
         std::string serr;
-        bool on = !std::filesystem::exists(share_off_file);
+        bool on = !fs::exists(share_off_file);
         share.set_enabled(on);
         if (share.start(serr)) streamer.set_share(share.guest_url(), on);
-        else std::fprintf(stderr, "[wsmd] Windows drives not shared: %s\n", serr.c_str());
+        else std::fprintf(stderr, "[wsmld] Host files not shared: %s\n", serr.c_str());
     }
 
-    // Explorer: double-clicking a .dmg/.pkg/.app installs it through wsmlaunch (no console);
-    // WSM starts with Windows so the runtime is warm when an app is opened.
-    {
-        wchar_t me[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, me, MAX_PATH);
-        std::string bin = std::filesystem::path(me).parent_path().string();
-        std::string launcher = bin + "\\wsmlaunch.exe";
+    // Register XDG desktop & MIME associations (skipped for /tmp test roots)
+    if (wsm::core::env_str("WSML_NO_SHELL_REGISTER").empty() && wsm_root.rfind("/tmp/", 0) != 0) {
+        std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
         std::string assoc_err;
-        wsm::runtime::register_windows_shell_associations(launcher, assoc_err);
-        HKEY run{};
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0,
-                            KEY_SET_VALUE, nullptr, &run, nullptr) == ERROR_SUCCESS) {
-            std::string v = "\"" + launcher + "\" --background";
-            RegSetValueExA(run, "WSM", 0, REG_SZ, reinterpret_cast<const BYTE*>(v.c_str()), static_cast<DWORD>(v.size() + 1));
-            RegCloseKey(run);
+        wsm::runtime::register_linux_shell_associations(launcher, assoc_err);
+
+        if (fs::exists(wsm_root + "/runtime/config/runtime-ready.json") &&
+            !fs::exists(wsm_root + "/runtime/config/no-autostart")) {
+            fs::path autostart_dir = fs::path(wsm::core::xdg_config_home()) / "autostart";
+            std::error_code aec;
+            fs::create_directories(autostart_dir, aec);
+            std::string appimage = wsm::core::env_str("APPIMAGE");
+            std::string bg_cmd = (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0)
+                ? ("\"" + appimage + "\" --background")
+                : ("\"" + launcher + "\" --background");
+            std::ofstream as(autostart_dir / "wsml-warm.desktop", std::ios::trunc);
+            if (as) {
+                as << "[Desktop Entry]\n"
+                   << "Type=Application\n"
+                   << "Name=WSML Background Runtime\n"
+                   << "Exec=" << bg_cmd << "\n"
+                   << "Terminal=false\n"
+                   << "NoDisplay=true\n";
+            }
         }
     }
 
-    // Keeps the runtime warm, like a phone keeps apps in memory: boot it in the background once
-    // (so the first app opens in seconds, not minutes), and pause it (vCPUs stopped, no CPU use)
-    // after a few minutes with no app window open. Opening an app resumes it instantly.
+    // Warm runtime lifecycle, virtio disk profile confirmation, auto-pause, and idle zstd compaction
     std::thread([&] {
-        Sleep(3000);
+        sleep_ms(3000);
         std::string e;
-        // Only a runtime that finished setup; a half-set-up one belongs to setup.
         if (runtime.status().state != wsm::runtime::RtState::NotInstalled &&
-            std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json"))
+            fs::exists(wsm_root + "/runtime/config/runtime-ready.json")) {
             runtime.ensure_running(e);
+        }
         int64_t idle_since = 0;
         bool reached = false;
-        for (;;) {
-            Sleep(5000);
+        while (g_running.load()) {
+            for (int i = 0; i < 50 && g_running.load(); ++i) sleep_ms(100);
+            if (!g_running.load()) break;
+            if (g_uninstalling.load()) continue;
+
             auto st = runtime.status().state;
             reached |= streamer.watching();
             {
-                // A runtime trying the virtio disk profile: keep it once macOS is up on it, or put
-                // SATA back if it isn't up after 12 minutes (a hard disk boot can take 5).
                 static int64_t trial_since = 0;
-                int64_t tnow = static_cast<int64_t>(GetTickCount64());
+                int64_t tnow = steady_ms();
                 if (st == wsm::runtime::RtState::Running && runtime.profile_state() == "2-trial") {
                     if (trial_since == 0) trial_since = tnow;
                     if (streamer.watching()) { runtime.confirm_disk_profile(true); trial_since = 0; }
@@ -619,45 +898,41 @@ int main() {
                     trial_since = 0;
                 }
             }
-            int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-            // Idle = no app window, no install or setup, nothing sent to the runtime for a while
-            // (a launch or install step in flight counts as activity). A file switches it off.
+            int64_t now = steady_ms();
             bool idle = st == wsm::runtime::RtState::Running && reached && streamer.window_count() == 0 &&
                         !installer.busy() && now - streamer.last_activity_ms() > 3 * 60 * 1000 &&
-                        !std::filesystem::exists(wsm_root + "\\runtime\\config\\no-autopause") &&
+                        !fs::exists(wsm_root + "/runtime/config/no-autopause") &&
                         ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
             if (!idle) { idle_since = 0; continue; }
             if (idle_since == 0) idle_since = now;
             if (now - idle_since > 3 * 60 * 1000) {
                 idle_since = 0;
-                const std::string pending = wsm_root + "\\runtime\\config\\compact-pending";
+                const std::string pending = wsm_root + "/runtime/config/compact-pending";
                 static int compact_tries = 0;
-                if (std::filesystem::exists(pending) && ++compact_tries > 3) {
-                    std::error_code rec;   // didn't work 3 times: stop trying, keep the runtime as is
-                    std::filesystem::remove(pending, rec);
+                if (fs::exists(pending) && ++compact_tries > 3) {
+                    std::error_code rec;
+                    fs::remove(pending, rec);
                 }
-                if (std::filesystem::exists(pending)) {
-                    // Once (after setup, or when asked): give the disk's free space back. Zero the
-                    // free space only when QEMU stores zero writes as nothing (else the image would
-                    // grow to its full size), then shut down, rewrite the image, start again.
+                if (fs::exists(pending)) {
                     std::string qb;
                     bool zeroes = runtime.qmp("{\"execute\":\"query-block\"}", qb, 5000) &&
                                   (qb.find("\"detect_zeroes\": \"on\"") != std::string::npos ||
                                    qb.find("\"detect_zeroes\":\"on\"") != std::string::npos);
-                    if (zeroes && streamer.copy_to_guest(wsm_root + "\\src\\wsm-guest\\agent\\wsm-shrink.sh",
-                                                         "Library/Caches/WSM/wsm-shrink.sh"))
+                    std::string shrink_sh = wsm::core::resolve_guest_script("agent/wsm-shrink.sh");
+                    if (zeroes && streamer.copy_to_guest(shrink_sh, "Library/Caches/WSM/wsm-shrink.sh")) {
                         streamer.guest_exec("zsh ~/Library/Caches/WSM/wsm-shrink.sh", nullptr, 40 * 60 * 1000);
+                    }
                     if (streamer.window_count() == 0 && !installer.busy()) {
                         if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
                         runtime.shutdown(e);
                         uint64_t b0 = 0, b1 = 0;
                         if (zeroes && runtime.compact(e, &b0, &b1)) {
                             std::error_code rec;
-                            std::filesystem::remove(pending, rec);
-                            std::ofstream(wsm_root + "\\runtime\\config\\compact-last")
+                            fs::remove(pending, rec);
+                            std::ofstream(wsm_root + "/runtime/config/compact-last")
                                 << (b0 >> 20) << " MB -> " << (b1 >> 20) << " MB\n";
                         }
-                        runtime.ensure_running(e);   // also applies WSM's QEMU options first
+                        runtime.ensure_running(e);
                     }
                     continue;
                 }
@@ -666,15 +941,15 @@ int main() {
         }
     }).detach();
 
-    // Apps that appear in macOS without WSM installing them (App Store downloads, an installer
-    // run inside macOS) join the library, Start menu and Desktop by themselves. Apps the user
-    // took off the library (hidden-apps.txt) stay off.
+    // Auto-sync Mac App Store / in-guest /Applications installs into Linux desktop launcher
     std::thread([&] {
-        const std::string hidden_file = wsm_root + "\\runtime\\config\\hidden-apps.txt";
-        for (;;) {
-            Sleep(20000);
+        const std::string hidden_file = wsm_root + "/runtime/config/hidden-apps.txt";
+        while (g_running.load()) {
+            for (int i = 0; i < 200 && g_running.load(); ++i) sleep_ms(100);
+            if (!g_running.load()) break;
+            if (g_uninstalling.load()) continue;
             if (!streamer.watching() || installer.busy() ||
-                !std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json"))
+                !fs::exists(wsm_root + "/runtime/config/runtime-ready.json"))
                 continue;
             std::string out;
             if (streamer.quick("for a in /Applications/*.app /Applications/*/*.app; do [ -L \"$a\" ] && continue; "
@@ -687,8 +962,6 @@ int main() {
                 for (std::string l; std::getline(in, l);) if (!l.empty()) hidden.insert(l);
             }
             {
-                // Hidden entries of apps no longer in macOS (removal finished) are dropped, so a
-                // later App Store download of the same app shows up again. Apple's stay hidden.
                 std::set<std::string> present, keep;
                 std::istringstream ls(out);
                 for (std::string l; std::getline(ls, l);) {
@@ -714,103 +987,64 @@ int main() {
                 bool have;
                 { std::lock_guard<std::mutex> lk(apps_mu); have = apps.find(id, known); }
                 if (have) continue;
-                if (installer.start_builtin(path, false)) break;   // one at a time; the rest next round
+                if (installer.start_builtin(path, false)) break;
             }
         }
     }).detach();
 
-    // Keep the macOS runtime invisible: hide any window QEMU or the GPU library opens.
-    // The moment a runtime window is created or shown (an event hook), so macOS's screen never
-    // flashes up while it boots; the poll stays as a safety net.
-    std::thread([] {
-        auto proc = [](HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
-            if (obj != OBJID_WINDOW || !h || GetAncestor(h, GA_ROOT) != h) return;
-            DWORD pid = 0;
-            GetWindowThreadProcessId(h, &pid);
-            HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (!ph) return;
-            wchar_t img[MAX_PATH] = {};
-            DWORD n = MAX_PATH;
-            bool qemu = QueryFullProcessImageNameW(ph, 0, img, &n) && n > 22 &&
-                        _wcsicmp(img + n - 22, L"qemu-system-x86_64.exe") == 0;
-            CloseHandle(ph);
-            if (qemu) hide_runtime_windows_once();
-        };
-        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, nullptr, proc, 0, 0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        MSG m;
-        while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
-    }).detach();
-    std::thread([] { for (;;) { hide_runtime_windows_once(); Sleep(400); } }).detach();
-
-    // Windows shutting down or restarting: shut macOS down properly first. Killing it mid-flight
-    // marks its disk dirty, and the next start then spends many minutes checking the disk.
-    std::thread([&] {
-        static WindowStreamerHook hook{&streamer, &runtime};
-        g_end_hook = &hook;
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = end_session_proc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"WsmSessionWatcher";
-        RegisterClassExW(&wc);
-        // A hidden top-level window: only those receive WM_QUERYENDSESSION.
-        HWND h = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"WSM", WS_POPUP, 0, 0, 0, 0,
-                                 nullptr, nullptr, wc.hInstance, nullptr);
-        (void)h;
-        SetProcessShutdownParameters(0x3FF, 0);   // be asked early, while the network is still up
-        MSG m;
-        while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
-    }).detach();
-
     if (audio.initialize(48000, 2)) {
-        std::cout << "[wsmd] WASAPI audio bridge ready on " << audio.device_name() << "\n";
+        std::cout << "[wsmld] PipeWire audio bridge ready on " << audio.device_name() << "\n";
     }
 
     {
         std::string sf_err;
-        shared_folders.add_mapping({"default", wsm::core::resolve_wsm_root() + "\\runtime\\shared", "/Volumes/WSM-Shared", false}, sf_err);
+        shared_folders.add_mapping({"default", wsm_root + "/runtime/shared", "/Volumes/WSML-Shared", false}, sf_err);
     }
 
-    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listen_sock == INVALID_SOCKET) {
-        std::cerr << "[wsmd] Failed to create listen socket\n";
+    int listen_sock = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (listen_sock < 0) {
+        std::cerr << "[wsmld] Failed to create listen socket\n";
         return 1;
     }
 
-    // Prevent child processes (QEMU, reims-ctl, 7z) from inheriting the HTTP listen socket!
-    SetHandleInformation(reinterpret_cast<HANDLE>(listen_sock), HANDLE_FLAG_INHERIT, 0);
-    int excl = 1;
-    setsockopt(listen_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+    int reuse = 1;
+    ::setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(17421);
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(listen_sock, 16) != 0) {
-        std::cerr << "[wsmd] Failed to bind 127.0.0.1:17421\n";
-        closesocket(listen_sock);
+    if (::bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_sock, 16) != 0) {
+        std::cerr << "[wsmld] Failed to bind 127.0.0.1:17421\n";
+        ::close(listen_sock);
         return 1;
     }
 
-    std::cout << "[wsmd] WSM Runtime Daemon listening on http://127.0.0.1:17421\n";
+    std::cout << "[wsmld] WSML Runtime Daemon listening on http://127.0.0.1:17421\n";
+
+    struct UninstallJob {
+        std::mutex mu;
+        std::string state = "idle";   // idle | stopping | removing | done | failed
+        std::string step, error, result_json = "null";
+        bool removed_anything = false;
+        std::string token;            // one-time, issued with the plan the user reviewed
+        std::chrono::steady_clock::time_point token_expiry{};
+        wsm::runtime::UninstallOptions opts;
+    } uninstall_job;
 
     std::mutex api_mutex;
     while (g_running.load()) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(listen_sock, &fds);
-        timeval tv{0, 250000};
-        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+        struct pollfd pfd{listen_sock, POLLIN, 0};
+        if (::poll(&pfd, 1, 250) <= 0 || !(pfd.revents & POLLIN)) continue;
 
-        SOCKET client = accept(listen_sock, nullptr, nullptr);
-        if (client == INVALID_SOCKET) continue;
+        int client = ::accept4(listen_sock, nullptr, nullptr, SOCK_CLOEXEC);
+        if (client < 0) continue;
 
         std::string req = read_full_http_request(client);
         if (req.empty()) {
-            closesocket(client);
+            ::close(client);
             continue;
         }
         std::istringstream iss(req);
@@ -822,21 +1056,143 @@ int main() {
         std::string resp;
         std::lock_guard<std::mutex> lock(api_mutex);
 
-        if (method == "OPTIONS") {
+        const bool is_get = (method == "GET" || method == "HEAD");
+        const bool uninstall_view = is_get && (path == "/uninstall" ||
+            (g_uninstalling.load() && (path == "/" || path == "/index.html" || path == "/setup" || path == "/setup.html")));
+        if (!is_get && method != "OPTIONS" && !request_from_this_app(req)) {
+            resp = http_response(403, "Forbidden", "{\"ok\":false,\"error\":\"Request refused: it did not come from the WSML app.\"}");
+        } else if (g_uninstalling.load() && !uninstall_view && method != "OPTIONS" &&
+                   !(is_get && (path.rfind("/ui/", 0) == 0 || path == "/api/uninstall/status"))) {
+            resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"WSML is being removed from this computer.\"}");
+        } else if (method == "OPTIONS") {
             resp = http_response(204, "No Content", "");
-        } else if (method == "GET" && (path == "/" || path == "/index.html")) {
-            std::string html = read_file_text(ui_dir + "\\index.html");
+        } else if (uninstall_view) {
+            std::string html = read_file_text(ui_dir + "/uninstall.html");
+            resp = html.empty() ? http_response(404, "Not Found", "Uninstall page not found", "text/plain")
+                                : http_response(200, "OK", method == "HEAD" ? "" : html, "text/html; charset=utf-8");
+        } else if (method == "POST" && path == "/api/uninstall/plan") {
+            std::string body = extract_http_body(req);
+            wsm::runtime::UninstallOptions opts;
+            opts.remove_installer = json_bool_field(body, "remove_installer", true);
+            opts.remove_shared_folder = json_bool_field(body, "remove_shared_folder", false);
+            auto env = wsm::runtime::UninstallEnv::current();
+            env.root = wsm_root;
+            auto plan = wsm::runtime::plan_uninstall(env, opts);
+            std::string token;
+            if (plan.error.empty()) {
+                std::random_device rd;
+                static const char hex[] = "0123456789abcdef";
+                for (int i = 0; i < 32; ++i) token.push_back(hex[rd() % 16]);
+                std::lock_guard<std::mutex> ul(uninstall_job.mu);
+                uninstall_job.token = token;
+                uninstall_job.token_expiry = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+                uninstall_job.opts = opts;
+            }
+            std::ostringstream o;
+            o << "{\"token\":\"" << token << "\",\"setup_running\":" << (provisioner.busy() ? "true" : "false")
+              << ",\"app_installing\":" << (installer.busy() ? "true" : "false")
+              << ",\"appimage\":\"" << json_escape_str(wsm::core::env_str("APPIMAGE")) << "\""
+              << ",\"package\":\"" << json_escape_str(wsm::core::env_str("WSML_PACKAGE")) << "\""
+              << ",\"plan\":" << wsm::runtime::uninstall_plan_to_json(plan) << "}";
+            resp = http_response(200, "OK", o.str());
+        } else if (method == "POST" && path == "/api/uninstall/begin") {
+            std::string body = extract_http_body(req);
+            std::string token = json_string_field(body, "token"), confirm = json_string_field(body, "confirm");
+            std::unique_lock<std::mutex> ul(uninstall_job.mu);
+            const bool token_ok = !uninstall_job.token.empty() && token == uninstall_job.token &&
+                                  std::chrono::steady_clock::now() < uninstall_job.token_expiry;
+            if (uninstall_job.state == "stopping" || uninstall_job.state == "removing" || uninstall_job.state == "done") {
+                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Removal is already running.\"}");
+            } else if (!token_ok) {
+                resp = http_response(403, "Forbidden", "{\"ok\":false,\"error\":\"This confirmation expired. Review the list again.\"}");
+            } else if (confirm != "REMOVE") {
+                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Type REMOVE to confirm.\"}");
+            } else if (installer.busy()) {
+                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"A Mac app is being installed. Try again when it finishes.\"}");
+            } else {
+                uninstall_job.token.clear();  // single use
+                uninstall_job.state = "stopping";
+                uninstall_job.step = "Stopping macOS";
+                uninstall_job.error.clear();
+                uninstall_job.result_json = "null";
+                const auto opts = uninstall_job.opts;
+                ul.unlock();
+                g_uninstalling.store(true);
+                std::thread([&, opts] {
+                    auto set = [&](const std::string& st, const std::string& step) {
+                        std::lock_guard<std::mutex> l(uninstall_job.mu);
+                        uninstall_job.state = st;
+                        uninstall_job.step = step;
+                    };
+                    auto fail = [&](const std::string& why) {
+                        std::cerr << "[wsmld] uninstall stopped: " << why << "\n";
+                        std::lock_guard<std::mutex> l(uninstall_job.mu);
+                        uninstall_job.state = "failed";
+                        uninstall_job.error = why;
+                    };
+                    std::cerr << "[wsmld] removing macOS support from " << wsm_root << "\n";
+                    if (provisioner.busy()) {
+                        set("stopping", "Stopping macOS setup");
+                        if (!provisioner.cancel(45000)) {
+                            fail("macOS setup didn't stop, so nothing was removed. Quit WSML and try again.");
+                            return;
+                        }
+                    }
+                    set("stopping", "Stopping the macOS runtime");
+                    streamer.stop();
+                    share.stop();
+                    std::string e;
+                    if (!runtime.force_stop(e)) {
+                        fail(e + " Nothing was removed. Quit WSML and try again.");
+                        return;
+                    }
+                    set("removing", "Removing files");
+                    auto env = wsm::runtime::UninstallEnv::current();
+                    env.root = wsm_root;
+                    auto plan = wsm::runtime::plan_uninstall(env, opts);
+                    if (!plan.error.empty()) { fail(plan.error + " Nothing was removed."); return; }
+                    {
+                        std::lock_guard<std::mutex> l(uninstall_job.mu);
+                        uninstall_job.removed_anything = true;
+                    }
+                    auto r = wsm::runtime::execute_uninstall(env, plan, [&](const std::string& label) { set("removing", label); });
+                    for (const auto& f : r.failed) std::cerr << "[wsmld] uninstall could not remove " << f << "\n";
+                    std::cerr << "[wsmld] uninstall finished: " << r.removed.size() << " removed, "
+                              << r.failed.size() << " failed, " << (r.freed_bytes >> 20) << " MB freed\n";
+                    {
+                        std::lock_guard<std::mutex> l(uninstall_job.mu);
+                        uninstall_job.result_json = wsm::runtime::uninstall_result_to_json(r);
+                        uninstall_job.state = r.ok ? "done" : "failed";
+                        uninstall_job.error = r.ok ? "" : "Some items couldn't be removed.";
+                        uninstall_job.step = r.ok ? "Done" : "Finished with problems";
+                    }
+                    // Leave time for the window to show the result, then exit so nothing re-creates
+                    // WSML's files. Opening the WSML app again sets everything up from scratch.
+                    std::this_thread::sleep_for(std::chrono::seconds(20));
+                    g_running.store(false);
+                }).detach();
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            }
+        } else if (is_get && path == "/api/uninstall/status") {
+            std::lock_guard<std::mutex> ul(uninstall_job.mu);
+            resp = http_response(200, "OK",
+                std::string("{\"state\":\"") + uninstall_job.state + "\",\"step\":\"" + json_escape_str(uninstall_job.step) +
+                "\",\"error\":\"" + json_escape_str(uninstall_job.error) + "\",\"removed_anything\":" +
+                (uninstall_job.removed_anything ? "true" : "false") + ",\"result\":" + uninstall_job.result_json + "}");
+        } else if (is_get && (path == "/" || path == "/index.html")) {
+            std::string html = read_file_text(ui_dir + "/index.html");
             resp = html.empty() ? http_response(404, "Not Found", "UI not found", "text/plain")
-                                : http_response(200, "OK", html, "text/html; charset=utf-8");
-        } else if (method == "GET" && (path == "/setup" || path == "/setup.html")) {
-            std::string html = read_file_text(ui_dir + "\\setup.html");
+                                : http_response(200, "OK", method == "HEAD" ? "" : html, "text/html; charset=utf-8");
+        } else if (is_get && (path == "/setup" || path == "/setup.html")) {
+            std::string html = read_file_text(ui_dir + "/setup.html");
             resp = html.empty() ? http_response(404, "Not Found", "Setup not found", "text/plain")
-                                : http_response(200, "OK", html, "text/html; charset=utf-8");
+                                : http_response(200, "OK", method == "HEAD" ? "" : html, "text/html; charset=utf-8");
         } else if (method == "GET" && path == "/api/setup/plan") {
             auto p = provisioner.plan();
             std::ostringstream o;
             o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
-              << ",\"whpx_ready\":" << (p.whpx_ready ? "true" : "false")
+              << ",\"kvm_ready\":" << (p.kvm_ready ? "true" : "false")
+              << ",\"whpx_ready\":" << (p.kvm_ready ? "true" : "false")
               << ",\"macos_name\":\"" << json_escape_str(p.macos_name) << "\""
               << ",\"download_bytes\":" << p.download_bytes
               << ",\"disk_needed_bytes\":" << p.disk_needed_bytes
@@ -849,13 +1205,10 @@ int main() {
         } else if (method == "POST" && path == "/api/setup/begin") {
             std::string body = extract_http_body(req);
             bool accepted = body.find("\"license_accepted\":true") != std::string::npos;
-            std::string err;
-            if (provisioner.begin(accepted, err)) resp = http_response(200, "OK", "{\"ok\":true}");
-            else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
+            std::string berr;
+            if (provisioner.begin(accepted, berr)) resp = http_response(200, "OK", "{\"ok\":true}");
+            else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(berr) + "\"}");
         } else if (method == "POST" && path == "/api/setup/repair") {
-            // Re-runs macOS's first-boot setup for WSM (account, key, auto-login, sudo) on an
-            // installed runtime. Body: "<vm> <ssh port>" (default "wsm-default 2222"); another
-            // VM is for testing the step on a copy. Progress: GET /api/setup/progress.
             std::string body = extract_http_body(req), vm_name = "wsm-default";
             int port = 2222;
             {
@@ -866,25 +1219,21 @@ int main() {
             }
             bool safe = !vm_name.empty() && vm_name.size() < 40;
             for (char c : vm_name) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')) safe = false;
-            std::string err = safe ? "" : "Bad runtime name.";
-            if (safe && provisioner.repair_first_boot(vm_name, port, err)) resp = http_response(200, "OK", "{\"ok\":true}");
-            else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
-        } else if (method == "GET" && path.rfind("/ui/", 0) == 0 &&
+            std::string rerr = safe ? "" : "Bad runtime name.";
+            if (safe && provisioner.repair_first_boot(vm_name, port, rerr)) resp = http_response(200, "OK", "{\"ok\":true}");
+            else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(rerr) + "\"}");
+        } else if (is_get && path.rfind("/ui/", 0) == 0 &&
                    path.find("..") == std::string::npos && path.find('\\') == std::string::npos &&
-                   std::filesystem::is_regular_file(ui_dir + "\\" + path.substr(4))) {
-            // Any file of the UI folder (styles, scripts, images), typed by extension.
+                   fs::is_regular_file(ui_dir + "/" + path.substr(4))) {
             std::string name = path.substr(4);
-            std::ifstream f(ui_dir + "\\" + name, std::ios::binary);
-            std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            auto ext = std::filesystem::path(name).extension().string();
+            std::string data = method == "HEAD" ? "" : read_file_text(ui_dir + "/" + name);
+            auto ext = fs::path(name).extension().string();
             const char* ct = ext == ".css" ? "text/css; charset=utf-8"
                            : ext == ".js" ? "application/javascript; charset=utf-8"
                            : ext == ".png" ? "image/png"
                            : ext == ".svg" ? "image/svg+xml"
                            : ext == ".webp" ? "image/webp" : "application/octet-stream";
             resp = http_response(200, "OK", data, ct);
-        } else if (method == "GET" && path == "/ui/setup.js") {
-            resp = http_response(200, "OK", read_file_text(ui_dir + "\\setup.js"), "application/javascript; charset=utf-8");
         } else if (method == "GET" && path == "/api/apps/icon") {
             std::string id = query.rfind("id=", 0) == 0 ? url_decode(query.substr(3)) : "";
             wsm::runtime::AppBundleInfo info;
@@ -897,38 +1246,60 @@ int main() {
             bool ok = export_diagnostics(wsm_root, out);
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") +
                                  ",\"path\":\"" + json_escape_str(out) + "\"}");
-        } else if (method == "GET" && path == "/ui/styles.css") {
-            resp = http_response(200, "OK", read_file_text(ui_dir + "\\styles.css"), "text/css; charset=utf-8");
-        } else if (method == "GET" && path == "/ui/app.js") {
-            resp = http_response(200, "OK", read_file_text(ui_dir + "\\app.js"), "application/javascript; charset=utf-8");
         } else if (method == "GET" && path == "/api/health") {
-            resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.1.0\",\"service\":\"wsmd\"}");
+            resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.3.0\",\"service\":\"wsmld\"}");
+        } else if (method == "GET" && path == "/api/theme") {
+            resp = http_response(200, "OK", read_omarchy_theme_json());
+        } else if (method == "GET" && path == "/api/settings") {
+            bool ctrl_as_cmd = !fs::exists(wsm_root + "/runtime/config/no-ctrl-swap");
+            bool hypr_tile = fs::exists(wsm_root + "/runtime/config/hyprland-tile");
+            bool share_on = share.enabled();
+            bool autopause = !fs::exists(wsm_root + "/runtime/config/no-autopause");
+            std::ostringstream o;
+            o << "{\"ctrl_as_cmd\":" << (ctrl_as_cmd ? "true" : "false")
+              << ",\"hyprland_tiling\":" << (hypr_tile ? "true" : "false")
+              << ",\"share_host\":" << (share_on ? "true" : "false")
+              << ",\"autopause\":" << (autopause ? "true" : "false") << "}";
+            resp = http_response(200, "OK", o.str());
+        } else if (method == "POST" && path == "/api/settings") {
+            std::string body = extract_http_body(req);
+            std::error_code sec;
+            fs::create_directories(wsm_root + "/runtime/config", sec);
+            if (body.find("\"ctrl_as_cmd\":true") != std::string::npos) {
+                fs::remove(wsm_root + "/runtime/config/no-ctrl-swap", sec);
+            } else if (body.find("\"ctrl_as_cmd\":false") != std::string::npos) {
+                std::ofstream(wsm_root + "/runtime/config/no-ctrl-swap") << "off\n";
+            }
+            if (body.find("\"hyprland_tiling\":true") != std::string::npos) {
+                std::ofstream(wsm_root + "/runtime/config/hyprland-tile") << "on\n";
+                apply_hyprland_mode_live(true);
+            } else if (body.find("\"hyprland_tiling\":false") != std::string::npos) {
+                fs::remove(wsm_root + "/runtime/config/hyprland-tile", sec);
+                apply_hyprland_mode_live(false);
+            }
+            if (body.find("\"autopause\":true") != std::string::npos) {
+                fs::remove(wsm_root + "/runtime/config/no-autopause", sec);
+            } else if (body.find("\"autopause\":false") != std::string::npos) {
+                std::ofstream(wsm_root + "/runtime/config/no-autopause") << "off\n";
+            }
+            resp = http_response(200, "OK", "{\"ok\":true}");
         } else if (method == "GET" && path == "/api/share") {
             resp = http_response(200, "OK", std::string("{\"enabled\":") + (share.enabled() ? "true" : "false") +
-                                 ",\"mac_path\":\"~/Windows\"}");
+                                 ",\"mac_path\":\"~/Linux\"}");
         } else if (method == "POST" && path == "/api/share") {
-            // Body "on" / "off": the Windows drives in Mac apps.
             bool on = extract_http_body(req).find("on") != std::string::npos;
             std::error_code rec;
-            if (on) std::filesystem::remove(share_off_file, rec);
+            if (on) fs::remove(share_off_file, rec);
             else std::ofstream(share_off_file) << "off\n";
             share.set_enabled(on);
             streamer.set_share(share.guest_url(), on);
             resp = http_response(200, "OK", std::string("{\"ok\":true,\"enabled\":") + (on ? "true" : "false") + "}");
         } else if (method == "GET" && path == "/api/system/storage") {
-            // Follow links: the runtime's disk may live on another drive than WSM itself.
-            std::string where = wsm_root;
-            HANDLE fh = CreateFileA((wsm_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2").c_str(), 0,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (fh != INVALID_HANDLE_VALUE) {
-                char fin[MAX_PATH * 2] = {};
-                DWORD fl = GetFinalPathNameByHandleA(fh, fin, sizeof(fin), FILE_NAME_NORMALIZED);
-                if (fl > 6 && fl < sizeof(fin)) where = std::string(fin).substr(std::string(fin).rfind("\\?\\", 0) == 0 ? 4 : 0);
-                CloseHandle(fh);
-            }
+            std::string disk_p = wsm_root + "/runtime/reims-ctl/vms/wsm-default/disk.qcow2";
+            std::string where = fs::exists(disk_p) ? disk_p : wsm_root;
             auto st = probe_storage(where);
-            bool slow = st.spinning;   // a USB SSD is fine; a spinning disk is what hurts
-            resp = http_response(200, "OK", "{\"drive\":\"" + json_escape_str(where.substr(0, 2)) + "\",\"bus\":\"" + st.bus +
+            bool slow = st.spinning;
+            resp = http_response(200, "OK", "{\"drive\":\"" + json_escape_str(st.drive) + "\",\"bus\":\"" + st.bus +
                                  "\",\"spinning\":" + (st.spinning ? "true" : "false") + ",\"slow\":" + (slow ? "true" : "false") + "}");
         } else if (method == "GET" && path == "/api/system") {
             auto rep = wsm::core::probe_host_system(wsm_root);
@@ -937,13 +1308,12 @@ int main() {
             auto st = vm.status(guest_bridge.is_connected());
             auto rt = runtime.status();
             std::ostringstream body;
-            // Runtime state comes from the single runtime owner (reims-ctl); "ready" additionally
-            // requires the in-guest helper to be connected.
             std::string state = wsm::runtime::rt_state_name(rt.state);
             if (rt.state == wsm::runtime::RtState::Running && !streamer.watching()) state = "waiting_for_guest";
+            auto rsz = runtime_size(wsm_root);
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
                  << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
-                 << "\",\"pid\":" << st.pid
+                 << "\",\"pid\":" << rt.pid
                  << ",\"exit_code\":" << st.last_exit_code
                  << ",\"uptime_ms\":" << st.uptime_ms
                  << ",\"qmp_reachable\":" << (st.qmp_reachable ? "true" : "false")
@@ -951,8 +1321,8 @@ int main() {
                  << ",\"open_windows\":" << streamer.window_count()
                  << ",\"last_error\":\"" << json_escape_str(st.last_error) << "\""
                  << ",\"qemu_log_tail\":\"" << json_escape_str(vm.read_qemu_log_tail(25)) << "\""
-                 << ",\"vcpus\":" << runtime_size().first
-                 << ",\"ram_mb\":" << runtime_size().second
+                 << ",\"vcpus\":" << rsz.first
+                 << ",\"ram_mb\":" << rsz.second
                  << ",\"headless\":" << (vm_cfg.headless ? "true" : "false")
                  << ",\"reims_vgpu\":" << (vm_cfg.enable_reims_vgpu ? "true" : "false")
                  << ",\"compositor_gpu\":\"" << json_escape_str(compositor.gpu_adapter_name())
@@ -971,36 +1341,27 @@ int main() {
                                      "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
             }
         } else if (method == "POST" && path == "/api/vm/sleep") {
-            // Pause: no CPU use, apps open again in seconds.
             std::string e; bool ok = runtime.pause(e);
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/vm/stop") {
-            // A real OS shutdown first: macOS's normal "quit apps" shutdown waits forever on an
-            // unsaved-document dialog nobody can see, and then the runtime gets powered off.
             if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
             std::string e; runtime.shutdown(e);
             resp = http_response(200, "OK", "{\"ok\":true,\"state\":\"stopped\"}");
         } else if (method == "POST" && path == "/api/vm/compact") {
-            // Settings > Free up space: done the next time no Mac app is open for a few minutes.
-            std::ofstream(wsm_root + "\\runtime\\config\\compact-pending") << "asked\n";
+            std::ofstream(wsm_root + "/runtime/config/compact-pending") << "asked\n";
             resp = http_response(200, "OK", "{\"ok\":true,\"scheduled\":true}");
         } else if (method == "GET" && path == "/api/vm/cmdline") {
             std::string cmd = vm.build_qemu_command(vm_cfg);
-            std::string escaped;
-            for (char c : cmd) {
-                if (c == '\\') escaped += "\\\\";
-                else if (c == '"') escaped += "\\\"";
-                else escaped.push_back(c);
-            }
-            resp = http_response(200, "OK", "{\"cmdline\":\"" + escaped + "\"}");
+            resp = http_response(200, "OK", "{\"cmdline\":\"" + json_escape_str(cmd) + "\"}");
         } else if (method == "POST" && path == "/api/compositor/test-window") {
             wsm::proto::WindowDescriptor desc{};
             desc.window_id = 9001;
-            desc.pid = GetCurrentProcessId();
+            desc.pid = static_cast<uint32_t>(::getpid());
+            desc.style_flags = (1u << 3);
             desc.bounds = {160, 140, 560, 340};
             desc.visible = 1;
-            compositor.create_or_update_window(desc, "WSM Hardware Surface (RTX 3060 Ti)");
-            Sleep(120);
+            compositor.create_or_update_window(desc, "WSML Hardware Surface (" + compositor.gpu_adapter_name() + ")");
+            sleep_ms(120);
             std::vector<uint8_t> px(560u * 340u * 4u, 255);
             for (uint32_t y = 0; y < 340; ++y) {
                 for (uint32_t x = 0; x < 560; ++x) {
@@ -1019,24 +1380,12 @@ int main() {
         } else if (method == "GET" && path == "/api/provision/status") {
             resp = http_response(200, "OK", provision.to_json());
         } else if (method == "POST" && path == "/api/provision/start") {
-            // Retired: it made a runtime without WSM's setup (no account, no auto-login, no SSH).
-            // Setup is POST /api/setup/begin (the wizard), repairs POST /api/setup/repair.
             resp = http_response(410, "Gone", "{\"ok\":false,\"error\":\"Use /api/setup/begin.\"}");
         } else if (method == "POST" && path == "/api/provision/delete") {
-            std::string cmd =
-                "powershell.exe -NoProfile -Command \""
-                "$env:XDG_DATA_HOME='" + wsm_root + "\\runtime'; $env:XDG_CACHE_HOME='" + wsm_root + "\\cache'; "
-                "Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
-                "Start-Sleep -Milliseconds 400; "
-                "& '" + wsm_root + "\\cache\\cargo\\bin\\reims-ctl.exe' delete wsm-default --yes 2>&1; "
-                "$vmDir='" + wsm_root + "\\runtime\\reims-ctl\\vms\\wsm-default'; "
-                "if (Test-Path $vmDir) { Remove-Item -Recurse -Force $vmDir }; "
-                "Write-Host 'Deleted wsm-default cleanly (cached installers preserved).'\"";
-            bool ok = provision.start_command(cmd, "Stopping QEMU and removing wsm-default via reims-ctl delete...");
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            resp = http_response(410, "Gone", "{\"ok\":false,\"error\":\"Use Settings > Remove macOS support.\"}");
         } else if (method == "GET" && path == "/api/setup/frame") {
-            wsm::core::QmpUnixClient qmp;
-            std::string ppm_path = wsm::core::resolve_wsm_root() + "\\cache\\tmp\\wsm_setup_frame.ppm";
+            wsm::core::QmpUnixClient qmp(runtime.qmp_socket());
+            std::string ppm_path = wsm::core::resolve_runtime_sock_dir() + "/wsml_setup_frame.ppm";
             std::string qerr;
             std::vector<uint8_t> bmp;
             if (qmp.capture_screendump_ppm(ppm_path, qerr) && wsm::core::ppm_file_to_bmp_bytes(ppm_path, bmp)) {
@@ -1053,49 +1402,46 @@ int main() {
                 x = std::atoi(body.substr(0, comma).c_str());
                 y = std::atoi(body.substr(comma + 1).c_str());
             }
-            wsm::core::QmpUnixClient qmp;
+            wsm::core::QmpUnixClient qmp(runtime.qmp_socket());
             bool ok = qmp.send_mouse_click(x, y, "left");
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/setup/key") {
             std::string qcode = extract_http_body(req);
-            wsm::core::QmpUnixClient qmp;
+            wsm::core::QmpUnixClient qmp(runtime.qmp_socket());
             bool ok = !qcode.empty() && qmp.send_key_qcode(qcode);
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "GET" && path == "/api/setup/telemetry") {
             uint64_t disk_bytes = 0;
             std::error_code ec;
-            auto disk_p = std::filesystem::path(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2");
-            if (std::filesystem::exists(disk_p, ec)) disk_bytes = std::filesystem::file_size(disk_p, ec);
-            bool has_template = std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\templates\\macos-base.qcow2", ec);
-            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
+            auto disk_p = fs::path(wsm_root + "/runtime/reims-ctl/vms/wsm-default/disk.qcow2");
+            if (fs::exists(disk_p, ec)) disk_bytes = fs::file_size(disk_p, ec);
+            bool has_template = fs::exists(wsm_root + "/runtime/templates/macos-base.qcow2", ec);
+            uint64_t total_mb = 0, avail_mb = 0;
+            read_host_mem_mb(total_mb, avail_mb);
             std::ostringstream oss;
             oss << "{\"disk_mb\":" << (disk_bytes / (1024ULL * 1024ULL))
-                << ",\"host_free_ram_mb\":" << (ms.ullAvailPhys / (1024ULL * 1024ULL))
+                << ",\"host_free_ram_mb\":" << avail_mb
                 << ",\"has_template\":" << (has_template ? "true" : "false") << "}";
             resp = http_response(200, "OK", oss.str());
         } else if (method == "POST" && path == "/api/template/save") {
-            std::filesystem::create_directories(wsm::core::resolve_wsm_root() + "\\runtime\\templates");
-            std::string cmd = "powershell.exe -NoProfile -Command \"Copy-Item '" + wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2' '" + wsm::core::resolve_wsm_root() + "\\runtime\\templates\\macos-base.qcow2' -Force; Copy-Item '" + wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\OVMF_VARS.fd' '" + wsm::core::resolve_wsm_root() + "\\runtime\\templates\\OVMF_VARS.fd' -Force; Write-Host 'Reusable runtime template saved to " + wsm::core::resolve_wsm_root() + "\\runtime\\templates'\"";
-            bool ok = provision.start_command(cmd, "Saving reusable macOS runtime template to " + wsm::core::resolve_wsm_root() + "\\runtime\\templates...");
+            std::error_code tec;
+            fs::create_directories(wsm_root + "/runtime/templates", tec);
+            std::string cmd = "cp --reflink=auto -f \"" + wsm_root + "/runtime/reims-ctl/vms/wsm-default/disk.qcow2\" \"" +
+                              wsm_root + "/runtime/templates/macos-base.qcow2\" && "
+                              "cp -f \"" + wsm_root + "/runtime/reims-ctl/vms/wsm-default/OVMF_VARS.fd\" \"" +
+                              wsm_root + "/runtime/templates/OVMF_VARS.fd\" && "
+                              "echo 'Reusable runtime template saved.'";
+            bool ok = provision.start_command(cmd, "Saving reusable macOS runtime template...");
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/provision/stop") {
             provision.cancel();
             resp = http_response(200, "OK", "{\"ok\":true}");
-        } else if (method == "POST" && path == "/api/provision/deploy-agent") {
-            std::string user = extract_http_body(req);
-            if (user.empty()) user = "user";
-            std::string cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + wsm::core::resolve_wsm_root() + "\\scripts\\provision-guest.ps1\" -DeployAgent -GuestUser \"" + user + "\"";
-            bool ok = provision.start_command(cmd, "Deploying WSM Guest Agent over SSH...");
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/fs/open") {
-            // Ensure W:\ drive is mapped to F:\WSM\fs and open in Windows Explorer
-            if (!std::filesystem::exists("W:\\")) {
-                std::system(("subst W: " + wsm::core::resolve_wsm_root() + "\\fs >nul 2>&1").c_str());
-            }
-            std::string target_s = std::filesystem::exists("W:\\") ? std::string("W:\\") : wsm::core::resolve_wsm_root() + "\\fs";
-            const char* target = target_s.c_str();
-            ShellExecuteA(nullptr, "open", "explorer.exe", target, nullptr, SW_SHOWNORMAL);
-            resp = http_response(200, "OK", std::string("{\"ok\":true,\"path\":\"") + json_escape_str(target) + "\"}");
+            std::string target = wsm_root + "/fs";
+            std::error_code fec;
+            fs::create_directories(target, fec);
+            spawn_double_fork({"xdg-open", target});
+            resp = http_response(200, "OK", "{\"ok\":true,\"path\":\"" + json_escape_str(target) + "\"}");
         } else if (method == "POST" && path == "/api/dialog/pick-app") {
             std::string picked = pick_macos_file_dialog();
             if (picked.empty()) {
@@ -1110,10 +1456,15 @@ int main() {
             wsm::runtime::AppBundleInfo info;
             std::string imp_err;
             if (apps.register_app(app_path, info, imp_err)) {
-                std::string ico_out = wsm::core::resolve_wsm_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-                if (!info.icon_path.empty()) wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
-                std::string lnk;
-                wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
+                std::string png_out = wsm_root + "/runtime/apps/icons/" + info.id + ".png";
+                std::string ico_out = wsm_root + "/runtime/apps/icons/" + info.id + ".ico";
+                if (!info.icon_path.empty()) {
+                    wsm::runtime::extract_icns_png(info.icon_path, png_out);
+                    wsm::runtime::convert_icns_to_ico(info.icon_path, ico_out);
+                }
+                std::string desktop_file;
+                wsm::runtime::create_app_start_menu_shortcut(info.name, info.id,
+                                                             fs::exists(png_out) ? png_out : ico_out, desktop_file);
                 resp = http_response(200, "OK", "{\"ok\":true,\"id\":\"" + json_escape_str(info.id) + "\",\"name\":\"" + json_escape_str(info.name) + "\"}");
             } else {
                 resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(imp_err) + "\"}");
@@ -1125,14 +1476,9 @@ int main() {
                 resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
             } else {
                 std::string start_err;
-                // Opens the app inside the runtime; its windows then appear on the Windows desktop.
-                // A paused runtime resumes instantly; a cold one boots, and the open is retried
-                // in the background so this request returns at once.
-                auto t0 = GetTickCount64();
+                auto t0 = steady_ms();
                 const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
                 runtime.ensure_running(start_err);
-                // Reconnect the window watcher only after a resume/boot. Doing it on every launch
-                // dropped and re-created every open window (flicker) and slowed the launch.
                 if (!was_running || !streamer.watching()) streamer.kick();
                 std::string launch_err;
                 bool sent = streamer.launch_app(info.id, launch_err);
@@ -1140,21 +1486,20 @@ int main() {
                     std::string id = info.id;
                     std::thread([&streamer, id] {
                         std::string e;
-                        for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) Sleep(3000);
+                        for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) sleep_ms(3000);
                     }).detach();
                 }
                 resp = http_response(200, "OK",
                                      std::string("{\"ok\":true,\"dispatched\":") + (sent ? "true" : "false") +
-                                     ",\"ms\":" + std::to_string(GetTickCount64() - t0) +
+                                     ",\"ms\":" + std::to_string(steady_ms() - t0) +
                                      ",\"runtime_state\":\"" + std::string(wsm::runtime::rt_state_name(runtime.status().state)) + "\"}");
             }
         } else if (method == "POST" && path == "/api/apps/remove") {
             std::string app_id = extract_http_body(req);
             wsm::runtime::AppBundleInfo gone;
             if (apps.find(app_id, gone)) {
+                wsm::runtime::remove_app_shortcuts(gone.id);
                 wsm::runtime::remove_app_shortcuts(gone.name);
-                // Remove the app from the runtime too (only bundles WSM installed in /Applications).
-                // Apps that ship with macOS (Safari, …) are only taken off the library.
                 if (gone.id.rfind("com.apple.", 0) != 0 &&
                     gone.bundle_path.rfind("/Applications/", 0) == 0 && gone.bundle_path.find("..") == std::string::npos &&
                     gone.bundle_path.size() > 18 && gone.bundle_path.find('\'') == std::string::npos) {
@@ -1164,13 +1509,11 @@ int main() {
                     }).detach();
                 }
                 std::error_code rec;
-                std::filesystem::remove(wsm_root + "\\runtime\\apps\\icons\\" + gone.id + ".ico", rec);
-                std::filesystem::remove(wsm_root + "\\runtime\\apps\\icons\\" + gone.id + ".png", rec);
+                fs::remove(wsm_root + "/runtime/apps/icons/" + gone.id + ".ico", rec);
+                fs::remove(wsm_root + "/runtime/apps/icons/" + gone.id + ".png", rec);
             }
             bool removed = apps.remove_app(app_id);
-            // Taken off on purpose: the app sync mustn't bring it back (Apple's apps stay in macOS;
-            // others until their removal there has finished).
-            if (removed) std::ofstream(wsm_root + "\\runtime\\config\\hidden-apps.txt", std::ios::app) << app_id << "\n";
+            if (removed) std::ofstream(wsm_root + "/runtime/config/hidden-apps.txt", std::ios::app) << app_id << "\n";
             resp = http_response(200, "OK", std::string("{\"ok\":") + (removed ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/apps/install") {
             std::string file = extract_http_body(req);
@@ -1179,13 +1522,12 @@ int main() {
                                  job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
                                      : std::string("{\"ok\":false,\"error\":\"Another app is being installed. Try again when it finishes.\"}"));
         } else if (method == "POST" && path == "/api/apps/add-builtin") {
-            // Body: path of an app that ships with macOS, e.g. /Applications/Safari.app.
             std::string app = extract_http_body(req);
             while (!app.empty() && (app.back() == '\r' || app.back() == '\n' || app.back() == ' ')) app.pop_back();
             uint64_t job = installer.start_builtin(app, true);
             resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
                                  job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
-                                     : std::string("{\"ok\":false,\"error\":\"WSM is busy adding another app. Try again when it finishes.\"}"));
+                                     : std::string("{\"ok\":false,\"error\":\"WSML is busy adding another app. Try again when it finishes.\"}"));
         } else if (method == "GET" && path == "/api/apps/install/status") {
             resp = http_response(200, "OK", installer.status_json());
         } else if (method == "GET" && path == "/api/stream/status") {
@@ -1196,15 +1538,13 @@ int main() {
         } else if (method == "GET" && path == "/api/stream/latency") {
             resp = http_response(200, "OK", streamer.latency_json());
         } else if (method == "POST" && path == "/api/stream/key") {
-            // Diagnostics: body = QEMU qcode ("a", "ret"); pressed through the same path as a real key.
             streamer.debug_key(extract_http_body(req));
             resp = http_response(200, "OK", "{\"ok\":true}");
         } else if (method == "GET" && path == "/api/stream/windows") {
             resp = http_response(200, "OK", streamer.debug_json());
         } else if (method == "POST" && path == "/api/stream/dump") {
-            // Body: runtime window id. Saves the frame last presented for it (diagnostics).
             std::string body = extract_http_body(req);
-            std::string out = wsm_root + "\\cache\\tmp\\frame-" + std::to_string(std::strtoul(body.c_str(), nullptr, 10)) + ".bmp";
+            std::string out = wsm_root + "/cache/tmp/frame-" + std::to_string(std::strtoul(body.c_str(), nullptr, 10)) + ".bmp";
             bool ok = streamer.debug_dump_frame(static_cast<uint32_t>(std::strtoul(body.c_str(), nullptr, 10)), out);
             resp = http_response(ok ? 200 : 404, ok ? "OK" : "Not Found", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "GET" && path == "/api/windows") {
@@ -1214,7 +1554,7 @@ int main() {
             for (size_t i = 0; i < wins.size(); ++i) {
                 body << "{\"id\":" << wins[i].window_id
                      << ",\"pid\":" << wins[i].pid
-                     << ",\"title\":\"" << wins[i].title << "\""
+                     << ",\"title\":\"" << json_escape_str(wins[i].title) << "\""
                      << ",\"width\":" << wins[i].width
                      << ",\"height\":" << wins[i].height
                      << ",\"frames\":" << wins[i].frames_presented << "}"
@@ -1226,15 +1566,48 @@ int main() {
             resp = http_response(404, "Not Found", "{\"error\":\"not_found\"}");
         }
 
-        send(client, resp.c_str(), static_cast<int>(resp.size()), 0);
-        closesocket(client);
+        const char* p = resp.data();
+        size_t rem = resp.size();
+        while (rem > 0) {
+            ssize_t w = ::send(client, p, rem, MSG_NOSIGNAL);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            p += w;
+            rem -= static_cast<size_t>(w);
+        }
+        ::close(client);
     }
 
-    closesocket(listen_sock);
+    ::close(listen_sock);
+
+    // A removal in progress owns the runtime, streamer and files; let it finish before tearing down.
+    for (int i = 0; i < 1200; ++i) {
+        std::string st;
+        { std::lock_guard<std::mutex> ul(uninstall_job.mu); st = uninstall_job.state; }
+        if (st != "stopping" && st != "removing") break;
+        sleep_ms(100);
+    }
+
+    // Cleanly flush and shut down macOS if SIGTERM/SIGINT ended the session
+    if (!g_uninstalling.load()) {
+        auto st = runtime.status().state;
+        if (st == wsm::runtime::RtState::Paused) {
+            std::string e;
+            runtime.resume(e);
+            sleep_ms(1200);
+        }
+        if (st == wsm::runtime::RtState::Running || st == wsm::runtime::RtState::Paused) {
+            streamer.quick("sync; sudo shutdown -h now", nullptr, 6000);
+            std::string e;
+            runtime.shutdown(e);
+        }
+    }
+
+    share.stop();
+    streamer.stop();
     guest_bridge.stop();
     audio.shutdown();
     clipboard.stop();
     compositor.stop();
-    WSACleanup();
     return 0;
 }

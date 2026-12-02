@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Remove macOS support</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <div class="wizard">
+    <nav class="rail glass-pane" aria-label="About removal">
+      <img class="brand-mark" src="/ui/wsm.png" alt="" />
+      <h1>Remove macOS support</h1>
+      <p>Deletes the macOS runtime and everything WSML added to this computer.</p>
+      <div class="rail-foot">Only files WSML created are removed. Anything else is listed and left alone.</div>
+    </nav>
+
+    <main class="pane glass-pane" id="pane" aria-live="polite"></main>
+  </div>
+
+  <script src="/ui/uninstall.js"></script>
+</body>
+</html>
