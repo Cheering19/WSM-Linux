@@ -414,7 +414,9 @@ std::vector<std::string> WindowStreamer::ssh_args(const std::string& remote_cmd)
     std::string key = root_ + "/runtime/config/guest/id_ed25519";
     ::chmod(key.c_str(), 0600);
     return {
-        "ssh", "-i", key, "-p", "2222",
+        // Only the runtime's key: not the user's ssh config or agent (see Provisioner::ssh_ok).
+        "ssh", "-F", "/dev/null", "-i", key, "-p", "2222",
+        "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
@@ -502,7 +504,8 @@ int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t
     std::string key = root_ + "/runtime/config/guest/id_ed25519";
     ::chmod(key.c_str(), 0600);
     std::vector<std::string> args = {
-        "scp", "-q", "-i", key, "-P", "2222",
+        "scp", "-q", "-F", "/dev/null", "-i", key, "-P", "2222",
+        "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",

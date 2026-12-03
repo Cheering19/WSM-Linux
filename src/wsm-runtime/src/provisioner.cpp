@@ -718,8 +718,10 @@ bool Provisioner::boot_into_recovery() {
 }
 
 bool Provisioner::ssh_ok(uint32_t timeout_ms) const {
-    std::string cmd = "ssh -i \"" + root_ + "/runtime/config/guest/id_ed25519\"" +
-                      " -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+    // -F /dev/null and IdentitiesOnly: use only the runtime's key, never the user's ssh config or
+    // agent (an agent with several keys exhausts sshd's MaxAuthTries before this key is offered).
+    std::string cmd = "ssh -F /dev/null -i \"" + root_ + "/runtime/config/guest/id_ed25519\"" +
+                      " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
                       " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
                       " wsm@127.0.0.1 \"sudo -n true && [ \\\"\\$(stat -f %Su /dev/console)\\\" = wsm ]\"";
     return run_quiet(cmd, timeout_ms) == 0;

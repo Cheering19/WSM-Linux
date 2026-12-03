@@ -193,7 +193,15 @@ function animatePercent(to) {
 
 async function poll() {
   clearTimeout(S.timer);
-  const s = await api("/api/setup/progress");
+  let s;
+  try { s = await api("/api/setup/progress"); }
+  catch {
+    // The background service is gone (closed, crashed or restarting): say so instead of freezing.
+    const d = document.getElementById("detail");
+    if (d) d.textContent = "Lost contact with WSML's background service. Reopen WSML if this doesn't clear up.";
+    S.timer = setTimeout(poll, 3000);
+    return;
+  }
   const ring = document.getElementById("ring"); if (!ring) return;
   const pct = Math.max(1, Math.min(100, Math.round(s.percent || 0)));
   ring.style.strokeDashoffset = String(534 * (1 - pct / 100));
