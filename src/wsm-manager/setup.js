@@ -229,5 +229,6 @@ async function poll() {
 (async () => {
   const s = await api("/api/setup/progress");
   if (s.state && s.state !== "idle" && s.state !== "failed" && s.state !== "ready") { S.accepted = true; go("install"); }
-  else go(location.hash === "#done" ? "done" : "welcome");
+  else if (s.state === "ready" || location.hash === "#done") go("done");  // never offer a fresh install over a finished one
+  else go("welcome");
 })();
