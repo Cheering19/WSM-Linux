@@ -108,6 +108,33 @@ It only removes paths WSML creates, never follows symbolic links, and lists anyt
 
 ---
 
+## How GPU Acceleration Works
+
+macOS only ships drivers for Apple's own GPUs and a few older AMD and Intel ones, so a normal macOS VM draws everything on the CPU, and GPU passthrough only works with an AMD card macOS still supports. WSML instead uses [reims-vgpu](https://github.com/steelbrain/reims-vgpu), a virtual GPU with its own macOS drivers that forwards Metal to your GPU's Vulkan driver:
+
+```
+ macOS guest                              Linux host
+ ───────────                              ──────────
+ Mac app (Metal API calls)
+    │
+ reims Metal bundle  ── serializes Metal calls into a command stream
+    │
+ reims kexts (drive a virtual PCI device, 1234:5247)
+    │  command rings in guest memory shared through /dev/udmabuf (no copies)
+ ═══╪══════════════ QEMU device: reims-graphics-pci ═══════════
+    ▼
+ libreims_vgpu  →  metal2vulkan (a Metal-shaped runtime on Vulkan)
+    ▼
+ host Vulkan driver (NVIDIA / AMD RADV)  →  your GPU
+```
+
+- The guest drivers are loaded through the VM's OpenCore image, so nothing is installed inside macOS. To macOS the device is a Metal 3 GPU named after your host GPU.
+- `/dev/udmabuf` and Linux 7.2+ are required because the guest's memory is handed to the GPU directly; older kernels give AMD GPUs the wrong pages.
+- WSML then streams each Mac app's windows into separate native Wayland windows through its own Vulkan compositor, instead of showing the whole macOS desktop.
+- It is a translation layer, not Apple's driver: most apps and the desktop run accelerated, while unusual Metal features can differ or be missing. See reims-vgpu's `docs/accuracy-ledger.md` and `docs/known-issues.md`.
+
+---
+
 ## Hyprland & Omarchy
 
 WSML detects Hyprland automatically (`$HYPRLAND_INSTANCE_SIGNATURE`) and applies non-destructive runtime Lua rules (`hl.window_rule`) for `wsml.app.*` windows:
@@ -145,7 +172,7 @@ See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for detailed architecture and ben
 - [`src/wsm-manager`](src/wsm-manager) — App library and unattended setup wizard UI.
 - [`src/wsm-guest`](src/wsm-guest) — Guest-side macOS Tahoe provisioning, app installation, trim, and APFS free-space shrink scripts.
 - [`tests`](tests) — Linux KVM, Vulkan, Wayland compositor loopback, QMP `AF_UNIX`, Mach-O, `.icns`, and WebDAV test suite (`wsm_core_tests`).
-- [`packaging`](packaging) — Automated upstream `reims-vgpu` + QEMU builder (`build-reims-linux.sh`) and AppImage bundler (`build-appimage.sh`).
+- [`packaging`](packaging) — Automated upstream `reims-vgpu` + QEMU builder (`build-reims-linux.sh`, pinned to a tested reims-vgpu commit), AppImage bundler (`build-appimage.sh`), the release build run in CI (`ci/build-appimage-arch.sh`), and the `wsml-bin` AUR package (`aur/`).
 
 ---
 
