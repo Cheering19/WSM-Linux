@@ -28,11 +28,29 @@ After a one-time automated setup (which downloads macOS directly from Apple on y
 
 ### System Requirements
 
-- **OS & Kernel:** x86_64 Linux with **kernel ≥ 6.8** (tested on Arch Linux / Omarchy `7.2.15`, Hyprland `0.56+`).
+- **OS & Kernel:** x86_64 Linux with **kernel ≥ 7.2** (setup refuses older kernels: before 7.2 the kernel hands AMD GPUs the wrong guest memory pages). Tested on Arch Linux / Omarchy `7.2.15`, Hyprland `0.56+`.
 - **Virtualization:** AMD-V or Intel VT-x enabled in BIOS/UEFI, `/dev/kvm` and `/dev/udmabuf` accessible (`kvm` group).
 - **GPU:** Discrete or modern integrated **Vulkan 1.3+** GPU supporting `VK_KHR_wayland_surface` and `VK_KHR_external_memory_fd` (NVIDIA 555+ proprietary/open-kernel driver or Mesa RADV).
 - **Desktop & Runtime Libraries:** Wayland compositor (Hyprland, Sway, KDE Plasma, GNOME), PipeWire (`pipewire-pulse`), `gtk3`, `webkit2gtk-4.1`, `openssh` (`ssh`/`scp`), `7zip` or `libarchive` (`bsdtar`), `fuse2`/`fuse3`.
-- **Memory & Storage:** 8 GB RAM minimum (16+ GB recommended); ~60 GB free SSD/NVMe space during initial macOS Tahoe setup (~19 GB after automatic cleanup and zstd compaction).
+- **Memory & Storage:** 16 GB RAM minimum (32+ GB recommended) and **~80 GB free SSD/NVMe space**. See [Resource Usage](#resource-usage) for measured numbers.
+
+#### Resource Usage
+
+Measured on the reference machine (32 threads, 94 GB RAM, RTX 5090, Omarchy) with macOS Tahoe 26.7.3 freshly set up and idle at the WSML manager:
+
+| Resource | Used | Notes |
+| --- | --- | --- |
+| **Guest RAM** | 16 GiB, reserved up front | WSML gives macOS a third of the host's RAM, clamped to 5–16 GiB. QEMU preallocates all of it while macOS runs, even when idle, so plan for it as a fixed cost. |
+| **VM process total** | ~18 GiB resident | Guest RAM plus ~1.3 GiB of QEMU, reims-vgpu and GPU driver overhead. |
+| **WSML itself** | ~0.9 GiB | Manager window with its WebKit processes ~0.7 GiB; background service `wsmld` ~0.16 GiB. Closing the manager window frees its share. |
+| **vCPUs** | 8 | 8 on hosts with 24+ threads, 6 with 12+, 4 with 8+, otherwise 2. |
+| **CPU while idle** | ~0.1–0.2 of one core | QEMU ~8% of a core, manager ~15% of a core with its WebKit process. Installing macOS and running apps use much more. |
+| **GPU memory** | ~1.4 GiB VRAM | Used by the VM through reims-vgpu while idle; grows with what Mac apps draw. |
+| **Disk: macOS system** | 54 GB | `runtime/reims-ctl/vms`, a growing qcow2 image with a 128 GiB limit. Mac apps you install add to it. |
+| **Disk: macOS installer** | 19 GB | `runtime/reims-ctl/installers`, kept so a reinstall skips the download. Delete it from **Remove macOS support** (or by hand) if you need the space. |
+| **Disk: total** | ~73 GB | Under `~/.local/share/wsml` (or `$WSML_ROOT`). |
+
+`wsml doctor` reports the host's KVM, GPU and free-storage readiness before you start.
 
 #### Arch Linux / Omarchy Prerequisites
 
