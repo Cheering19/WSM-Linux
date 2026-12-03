@@ -112,7 +112,7 @@ std::string http_post_daemon(const std::string& path, const std::string& body) {
 }
 
 void print_usage() {
-    std::cout << "WSML — Subsystem for macOS on Linux (CLI v0.3.0)\n"
+    std::cout << "WSML — Subsystem for macOS on Linux (CLI v0.3.1)\n"
               << "Usage:\n"
               << "  wsml doctor              Probe Linux KVM, udmabuf, Vulkan/GPU, Wayland/Hyprland, and storage\n"
               << "  wsml vm-cmd              Print the configured QEMU KVM + reims-vgpu + PipeWire command\n"

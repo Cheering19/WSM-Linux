@@ -1247,7 +1247,7 @@ int main() {
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") +
                                  ",\"path\":\"" + json_escape_str(out) + "\"}");
         } else if (method == "GET" && path == "/api/health") {
-            resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.3.0\",\"service\":\"wsmld\"}");
+            resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.3.1\",\"service\":\"wsmld\"}");
         } else if (method == "GET" && path == "/api/theme") {
             resp = http_response(200, "OK", read_omarchy_theme_json());
         } else if (method == "GET" && path == "/api/settings") {

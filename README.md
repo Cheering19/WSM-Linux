@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="WSML icon"></p>
 <h1 align="center">WSML</h1>
 <p align="center"><strong>Subsystem for macOS on Linux</strong><br>Run macOS applications in individual native Wayland windows — built for Linux, Hyprland &amp; Omarchy.</p>
-<p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.3.0 AppImage"> <img src="assets/branding/platform-badge.svg" alt="Linux Wayland x86_64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
+<p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.3.1 AppImage"> <img src="assets/branding/platform-badge.svg" alt="Linux Wayland x86_64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
 
 **WSML** brings macOS applications directly onto your Linux Wayland desktop. Inspired by the seamless application model of WSM/WSL, WSML manages a headless KVM-virtualized macOS Tahoe runtime with **Metal-over-Vulkan GPU acceleration (`reims-vgpu`)** and streams each macOS application into its own rootless Wayland + Vulkan surface alongside your native Linux windows.
 
