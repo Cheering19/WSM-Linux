@@ -1440,10 +1440,12 @@ void RootlessCompositor::stop() {
     if (impl_->vk_instance) {
         vkDestroyInstance(impl_->vk_instance, nullptr);
         impl_->vk_instance = VK_NULL_HANDLE;
+        impl_->vk_phys = VK_NULL_HANDLE;
     }
 
     if (impl_->cursor_surface) { wl_surface_destroy(impl_->cursor_surface); impl_->cursor_surface = nullptr; }
     if (impl_->cursor_theme) { wl_cursor_theme_destroy(impl_->cursor_theme); impl_->cursor_theme = nullptr; }
+    impl_->default_cursor_img = nullptr;
     if (impl_->pointer) { wl_pointer_destroy(impl_->pointer); impl_->pointer = nullptr; }
     if (impl_->keyboard) { wl_keyboard_destroy(impl_->keyboard); impl_->keyboard = nullptr; }
     if (impl_->seat) { wl_seat_destroy(impl_->seat); impl_->seat = nullptr; }
