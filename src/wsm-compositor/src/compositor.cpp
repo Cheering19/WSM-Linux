@@ -1414,6 +1414,8 @@ void RootlessCompositor::stop() {
     }
     if (impl_->pump_thread.joinable()) {
         impl_->pump_thread.join();
+        std::lock_guard<std::mutex> qlk(impl_->cmd_mutex);
+        impl_->cmd_queue.clear();
     }
     if (impl_->wakeup_fd >= 0) {
         ::close(impl_->wakeup_fd);
