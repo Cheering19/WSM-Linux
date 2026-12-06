@@ -1,7 +1,7 @@
 #include "wsm/window_streamer.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/qmp_unix.hpp"
-#include "wsm/ppm_rows.hpp"
+#include "wsm/captured_ppm.hpp"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -338,6 +338,44 @@ struct BmpInfoHdr {
     uint32_t biClrImportant = 0;
 };
 #pragma pack(pop)
+
+// Scale the guest origin and extent separately, as in the window descriptor.
+std::pair<int, int> clipped_axis(int origin, int extent, double scale, int limit) {
+    const int64_t first = static_cast<int64_t>(origin * scale);
+    const int64_t count = static_cast<int64_t>(extent * scale);
+    const int start = static_cast<int>(std::clamp<int64_t>(first, 0, limit));
+    const int end = static_cast<int>(std::clamp<int64_t>(first + count, 0, limit));
+    return {start, end - start};
+}
+
+// The buffers do not alias. Let x86 hosts use byte shuffles for packed RGB.
+#if defined(__x86_64__) && defined(__ELF__) && defined(__GNUC__)
+__attribute__((target_clones("ssse3", "default")))
+#endif
+void copy_rgb_row(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int width) {
+    for (int x = 0; x < width; ++x, src += 3, dst += 4) {
+        dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = 255;
+    }
+}
+
+// Keep the pixels used to reconstruct portions covered by another app. A
+// large unobscured crop already exists in the immutable RGB source snapshot.
+struct CleanCrop {
+    int width = 0, height = 0;
+    int left = 0, top = 0;
+    std::shared_ptr<const CapturedPpm> source;
+    std::vector<uint8_t> bgra;
+
+    void restore(uint8_t* dst, int row, int col, int count) const {
+        if (source) {
+            const size_t offset = static_cast<size_t>(top + row) * source->width + left + col;
+            copy_rgb_row(source->pixels + offset * 3, dst, count);
+        } else {
+            const size_t offset = static_cast<size_t>(row) * width + col;
+            std::memcpy(dst, bgra.data() + offset * 4, static_cast<size_t>(count) * 4);
+        }
+    }
+};
 
 // Makes the runtime's flat desktop colour transparent inside a window's corner squares and
 // un-blends the anti-aliased edge, so the window keeps macOS's exact rounded shape on Wayland.
@@ -1184,10 +1222,9 @@ void WindowStreamer::capture_loop() {
     const std::string sock_dir = core::resolve_runtime_sock_dir();
     wsm::core::QmpSession qmp(sock_dir + "/wsml-cap.sock", core::resolve_reims_qmp_socket(vmd));
 
-    std::vector<uint8_t> shot;
     std::map<uint32_t, std::shared_ptr<const Frame>> prev;
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
-    std::map<uint32_t, std::vector<uint8_t>> clean;
+    std::map<uint32_t, CleanCrop> clean;
     std::set<uint32_t> redo;
     uint8_t key[3] = {22, 20, 18};
     int64_t last_full = 0;
@@ -1220,17 +1257,7 @@ void WindowStreamer::capture_loop() {
         const int64_t input_at_start = last_input_ms_.load();
         const bool typing = now_ms() - input_at_start < kInputCaptureWindowMs;
         const bool vnc = vnc_live_.load() && !typing;
-        // Find the same unobscured desktop sample for the corner matte on either feed.
-        int sample_x = -1, sample_y = 0;
-        const int probes[][2] = {{4, 40}, {sw - 5, 40}, {4, sh - 5}, {sw - 5, sh - 5}};
-        for (const auto& pt : probes) {
-            if (pt[0] < 0 || pt[0] >= sw || pt[1] < 0 || pt[1] >= sh) continue;
-            const bool covered = std::any_of(list.begin(), list.end(), [&](const GuestWin& g) {
-                return pt[0] >= g.x && pt[0] < g.x + g.w && pt[1] >= g.y && pt[1] < g.y + g.h;
-            });
-            if (!covered) { sample_x = pt[0]; sample_y = pt[1]; break; }
-        }
-        int first_row = 0;
+        std::shared_ptr<const CapturedPpm> dump;
         int bpp = 4;
 
         std::unique_lock<std::mutex> fb_lock(fb_mu_, std::defer_lock);
@@ -1249,53 +1276,38 @@ void WindowStreamer::capture_loop() {
             int64_t td = now_ms();
             if (!qmp.capture_screendump_ppm(ppm_path_, err)) { sleep_ms(300); continue; }
             diag_dump_ms_.store(now_ms() - td);
-            std::ifstream f(ppm_path_, std::ios::binary);
-            if (!f) { sleep_ms(100); continue; }
-            std::string magic; int maxv = 0;
-            f >> magic >> fw >> fh >> maxv;
-            f.get();
-            if (magic != "P6" || fw <= 0 || fh <= 0) { sleep_ms(100); continue; }
-            const double scale = static_cast<double>(fh) / sh;
-            first_row = fh;
-            int end_row = 0;
-            for (const auto& g : list) {
-                const auto [top, bottom] = clipped_rows(g.y, g.h, scale, fh);
-                if (bottom <= top) continue;
-                first_row = std::min(first_row, top);
-                end_row = std::max(end_row, bottom);
-            }
-            const int sample_col = sample_x < 0 ? -1 : static_cast<int>(sample_x * (static_cast<double>(fw) / sw));
-            const int sample_row = static_cast<int>(sample_y * scale);
-            if (end_row <= first_row) {  // All windows are outside the framebuffer.
-                first_row = sample_row;
-                end_row = first_row + 1;
-            }
-            if (!read_ppm_rows(f, fw, fh, first_row, end_row, sample_col, sample_row, key, shot)) {
-                sleep_ms(50);
-                continue;
-            }
-            src = shot.data();
+            dump = std::make_shared<CapturedPpm>(ppm_path_);
+            if (!dump->pixels) { sleep_ms(50); continue; }
+            fw = dump->width;
+            fh = dump->height;
+            src = dump->pixels;
             bpp = 3;
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
-        const double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
-        if (vnc && sample_x >= 0) {
-            const int row = static_cast<int>(sample_y * sy);
-            const int col = static_cast<int>(sample_x * sx);
-            const uint8_t* s = src + (static_cast<size_t>(row) * fw + col) * bpp;
-            std::memcpy(key, s, 3);
+        double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
+
+        {
+            const int pts[4][2] = {{4, 40}, {sw - 5, 40}, {4, sh - 5}, {sw - 5, sh - 5}};
+            for (auto& pt : pts) {
+                if (pt[0] < 0 || pt[0] >= sw || pt[1] < 0 || pt[1] >= sh) continue;
+                bool covered = false;
+                for (auto& g : list)
+                    covered |= pt[0] >= g.x && pt[0] < static_cast<int64_t>(g.x) + g.w &&
+                               pt[1] >= g.y && pt[1] < static_cast<int64_t>(g.y) + g.h;
+                if (covered) continue;
+                const uint8_t* s = src + (static_cast<size_t>(pt[1] * sy) * fw + static_cast<size_t>(pt[0] * sx)) * bpp;
+                if (bpp == 4) { key[0] = s[0]; key[1] = s[1]; key[2] = s[2]; }
+                else { key[0] = s[2]; key[1] = s[1]; key[2] = s[0]; }
+                break;
+            }
         }
 
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; };
         std::vector<Out> outs;
         for (const GuestWin& g : list) {
-            const auto [py, bottom] = clipped_rows(g.y, g.h, sy, fh);
-            int px = static_cast<int>(g.x * sx);
-            int pw = static_cast<int>(g.w * sx);
-            const int ph = bottom - py;
-            if (px < 0) { pw += px; px = 0; }
-            if (px + pw > fw) pw = fw - px;
+            const auto [px, pw] = clipped_axis(g.x, g.w, sx, fw);
+            const auto [py, ph] = clipped_axis(g.y, g.h, sy, fh);
             if (pw <= 0 || ph <= 0) continue;
             if (now_ms() - g.changed_ms < 120) continue;
             auto geom = std::make_tuple(px, py, pw, ph);
@@ -1323,23 +1335,18 @@ void WindowStreamer::capture_loop() {
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             for (int row = 0; row < ph; ++row) {
-                const uint8_t* r = src + (static_cast<size_t>(py - first_row + row) * fw + px) * bpp;
+                const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
                 uint8_t* d = &o.px[row * stride];
                 if (bpp == 4) {
                     std::memcpy(d, r, stride);
                     for (size_t byte = 3; byte < stride; byte += 4) d[byte] = 255;
                     continue;
                 }
-                for (int c = 0; c < pw; ++c, r += 3, d += 4) {
-                    d[0] = r[2];
-                    d[1] = r[1];
-                    d[2] = r[0];
-                    d[3] = 255;
-                }
+                copy_rgb_row(r, d, pw);
             }
             if (!cover.empty()) {
                 auto pit = clean.find(g.wid);
-                const bool have_prev = pit != clean.end() && pit->second.size() == o.px.size();
+                const bool have_prev = pit != clean.end() && pit->second.width == pw && pit->second.height == ph;
                 uint8_t fill[4] = {236, 236, 236, 255};
                 if (!have_prev) {
                     std::map<uint32_t, int> hist;
@@ -1359,17 +1366,31 @@ void WindowStreamer::capture_loop() {
                     for (int row = rc.y0; row < rc.y1; ++row) {
                         uint8_t* d = &o.px[(static_cast<size_t>(row) * pw + rc.x0) * 4];
                         const size_t n = static_cast<size_t>(rc.x1 - rc.x0) * 4;
-                        if (have_prev) std::memcpy(d, &pit->second[(static_cast<size_t>(row) * pw + rc.x0) * 4], n);
+                        if (have_prev) pit->second.restore(d, row, rc.x0, rc.x1 - rc.x0);
                         else for (size_t i = 0; i < n; i += 4) std::memcpy(d + i, fill, 4);
                     }
             }
-            // Keep the clean crop opaque too, so pixels restored from it do not need another alpha pass.
-            if (settled) clean[g.wid] = o.px;
-            else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
+            if (settled) {
+                auto& saved = clean[g.wid];
+                saved.width = pw; saved.height = ph;
+                // Bound retained source memory by the size of the BGRA copy it replaces.
+                if (dump && cover.empty() && dump->byte_size() <= o.px.size()) {
+                    saved.source = dump;
+                    saved.left = px; saved.top = py;
+                    std::vector<uint8_t>().swap(saved.bgra);
+                } else {
+                    saved.source.reset();
+                    saved.bgra = o.px;
+                }
+            } else if (auto ci = clean.find(g.wid); ci != clean.end() &&
+                       (ci->second.width != pw || ci->second.height != ph)) {
+                clean.erase(ci);
+            }
             prev_geom[g.wid] = geom;
             outs.push_back(std::move(o));
         }
         if (fb_lock.owns_lock()) fb_lock.unlock();
+        dump.reset();
 
         bool presented = false;
         for (Out& o : outs) {
