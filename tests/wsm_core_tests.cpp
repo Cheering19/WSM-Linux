@@ -1,9 +1,9 @@
 #include "wsm/app_registry.hpp"
 #include "wsm/compositor.hpp"
+#include "wsm/captured_ppm.hpp"
 #include "wsm/guest_bridge.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
-#include "wsm/ppm_rows.hpp"
 #include "wsm/protocol.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/services.hpp"
@@ -27,7 +27,6 @@
 #include <iostream>
 #include <iterator>
 #include <map>
-#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -61,26 +60,28 @@ int main() {
     fs::create_directories(tmp_root + "/shared");
 
     {
-        using wsm::runtime::clipped_rows;
-        using wsm::runtime::read_ppm_rows;
-        WSM_CHECK(clipped_rows(-3, 10, 1.25, 16) == std::make_pair(0, 9));
-        WSM_CHECK(clipped_rows(10, 10, 1.25, 16) == std::make_pair(12, 16));
-
-        // The stream is positioned just past the PPM header. Each test row is six bytes.
-        const std::string raster = "abcdef" "ghijkl" "mnopqr" "stuvwx";
-        std::vector<uint8_t> pixels;
-        uint8_t key[3]{};
-        for (int sample_y : {0, 1, 3}) {
-            std::istringstream input("hdr" + raster);
-            input.seekg(3);
-            WSM_CHECK(read_ppm_rows(input, 2, 4, 1, 3, 1, sample_y, key, pixels));
-            WSM_CHECK(std::string(pixels.begin(), pixels.end()) == "ghijklmnopqr");
-            const auto rgb = raster.substr(6 * sample_y + 3, 3);
-            WSM_CHECK(key[0] == rgb[2] && key[1] == rgb[1] && key[2] == rgb[0]);
-        }
-        // A complete requested band does not make a truncated framebuffer valid.
-        std::istringstream truncated(raster.substr(0, raster.size() - 1));
-        WSM_CHECK(!read_ppm_rows(truncated, 2, 4, 1, 3, -1, 0, key, pixels));
+        const std::string path = tmp_root + "/frame.ppm";
+        const std::string rgb = "\n# abcd12345";
+        const auto write = [&](const std::string& data) {
+            std::ofstream(path, std::ios::binary) << data;
+        };
+        write("P6\n2 2\n255\n" + rgb);
+        wsm::runtime::CapturedPpm first(path);
+        WSM_CHECK(first.pixels && first.width == 2 && first.height == 2);
+        // A later capture may replace the entire file at the original path.
+        write("P6\n2 2\n255\n" + rgb.substr(1));
+        wsm::runtime::CapturedPpm truncated(path);
+        WSM_CHECK(!truncated.pixels);
+        WSM_CHECK(std::memcmp(first.pixels, rgb.data(), rgb.size()) == 0);
+        write("P6\n2147483647 2147483647\n255\n");
+        wsm::runtime::CapturedPpm invalid(path);
+        WSM_CHECK(!invalid.pixels);
+        std::ofstream writer(path, std::ios::binary);
+        writer << "P6\n2 2\n255\n" << rgb << std::flush;
+        wsm::runtime::CapturedPpm held(path);
+        WSM_CHECK(held.pixels);
+        writer.seekp(0); writer << std::string(32, 'z') << std::flush;
+        WSM_CHECK(std::memcmp(held.pixels, rgb.data(), rgb.size()) == 0);
     }
 
     std::cout << "[test] 1. Protocol header validation...\n";
