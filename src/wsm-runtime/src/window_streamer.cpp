@@ -1,6 +1,7 @@
 #include "wsm/window_streamer.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/qmp_unix.hpp"
+#include "wsm/ppm_rows.hpp"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -1193,9 +1194,11 @@ void WindowStreamer::capture_loop() {
 
     while (running_.load()) {
         std::vector<GuestWin> list;
+        int sw, sh;
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto& [wid, g] : wins_) list.push_back(g);
+            sw = screen_w_; sh = screen_h_;
         }
         auto alive = [&](uint32_t wid) { for (auto& g : list) if (g.wid == wid) return true; return false; };
         for (auto it = prev.begin(); it != prev.end();) it = alive(it->first) ? std::next(it) : prev.erase(it);
@@ -1217,6 +1220,17 @@ void WindowStreamer::capture_loop() {
         const int64_t input_at_start = last_input_ms_.load();
         const bool typing = now_ms() - input_at_start < kInputCaptureWindowMs;
         const bool vnc = vnc_live_.load() && !typing;
+        // Find the same unobscured desktop sample for the corner matte on either feed.
+        int sample_x = -1, sample_y = 0;
+        const int probes[][2] = {{4, 40}, {sw - 5, 40}, {4, sh - 5}, {sw - 5, sh - 5}};
+        for (const auto& pt : probes) {
+            if (pt[0] < 0 || pt[0] >= sw || pt[1] < 0 || pt[1] >= sh) continue;
+            const bool covered = std::any_of(list.begin(), list.end(), [&](const GuestWin& g) {
+                return pt[0] >= g.x && pt[0] < g.x + g.w && pt[1] >= g.y && pt[1] < g.y + g.h;
+            });
+            if (!covered) { sample_x = pt[0]; sample_y = pt[1]; break; }
+        }
+        int first_row = 0;
         int bpp = 4;
 
         std::unique_lock<std::mutex> fb_lock(fb_mu_, std::defer_lock);
@@ -1241,41 +1255,47 @@ void WindowStreamer::capture_loop() {
             f >> magic >> fw >> fh >> maxv;
             f.get();
             if (magic != "P6" || fw <= 0 || fh <= 0) { sleep_ms(100); continue; }
-            shot.resize(static_cast<size_t>(fw) * fh * 3);
-            f.read(reinterpret_cast<char*>(shot.data()), static_cast<std::streamsize>(shot.size()));
-            if (!f) { sleep_ms(50); continue; }
+            const double scale = static_cast<double>(fh) / sh;
+            first_row = fh;
+            int end_row = 0;
+            for (const auto& g : list) {
+                const auto [top, bottom] = clipped_rows(g.y, g.h, scale, fh);
+                if (bottom <= top) continue;
+                first_row = std::min(first_row, top);
+                end_row = std::max(end_row, bottom);
+            }
+            const int sample_col = sample_x < 0 ? -1 : static_cast<int>(sample_x * (static_cast<double>(fw) / sw));
+            const int sample_row = static_cast<int>(sample_y * scale);
+            if (end_row <= first_row) {  // All windows are outside the framebuffer.
+                first_row = sample_row;
+                end_row = first_row + 1;
+            }
+            if (!read_ppm_rows(f, fw, fh, first_row, end_row, sample_col, sample_row, key, shot)) {
+                sleep_ms(50);
+                continue;
+            }
             src = shot.data();
             bpp = 3;
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
-        int sw, sh;
-        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
-        double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
-
-        {
-            const int pts[4][2] = {{4, 40}, {sw - 5, 40}, {4, sh - 5}, {sw - 5, sh - 5}};
-            for (auto& pt : pts) {
-                bool covered = false;
-                for (auto& g : list)
-                    covered |= pt[0] >= g.x && pt[0] < g.x + g.w && pt[1] >= g.y && pt[1] < g.y + g.h;
-                if (covered) continue;
-                const uint8_t* s = src + (static_cast<size_t>(pt[1] * sy) * fw + static_cast<size_t>(pt[0] * sx)) * bpp;
-                if (bpp == 4) { key[0] = s[0]; key[1] = s[1]; key[2] = s[2]; }
-                else { key[0] = s[2]; key[1] = s[1]; key[2] = s[0]; }
-                break;
-            }
+        const double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
+        if (vnc && sample_x >= 0) {
+            const int row = static_cast<int>(sample_y * sy);
+            const int col = static_cast<int>(sample_x * sx);
+            const uint8_t* s = src + (static_cast<size_t>(row) * fw + col) * bpp;
+            std::memcpy(key, s, 3);
         }
 
         struct Out { uint32_t wid; int pw, ph, y0, y1; bool full; std::vector<uint8_t> px; };
         std::vector<Out> outs;
         for (const GuestWin& g : list) {
-            int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
-            int pw = static_cast<int>(g.w * sx), ph = static_cast<int>(g.h * sy);
+            const auto [py, bottom] = clipped_rows(g.y, g.h, sy, fh);
+            int px = static_cast<int>(g.x * sx);
+            int pw = static_cast<int>(g.w * sx);
+            const int ph = bottom - py;
             if (px < 0) { pw += px; px = 0; }
-            if (py < 0) { ph += py; py = 0; }
             if (px + pw > fw) pw = fw - px;
-            if (py + ph > fh) ph = fh - py;
             if (pw <= 0 || ph <= 0) continue;
             if (now_ms() - g.changed_ms < 120) continue;
             auto geom = std::make_tuple(px, py, pw, ph);
@@ -1303,7 +1323,7 @@ void WindowStreamer::capture_loop() {
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             for (int row = 0; row < ph; ++row) {
-                const uint8_t* r = src + (static_cast<size_t>(py + row) * fw + px) * bpp;
+                const uint8_t* r = src + (static_cast<size_t>(py - first_row + row) * fw + px) * bpp;
                 uint8_t* d = &o.px[row * stride];
                 if (bpp == 4) {
                     std::memcpy(d, r, stride);
