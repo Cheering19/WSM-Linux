@@ -8,7 +8,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 pacman -Syu --noconfirm --needed \
     base-devel git sudo curl file cmake ninja pkgconf rustup \
-    gtk3 webkit2gtk-4.1 vulkan-headers vulkan-icd-loader wayland wayland-protocols \
+    gtk3 gtk-vnc webkit2gtk-4.1 vulkan-headers vulkan-icd-loader wayland wayland-protocols \
     libxkbcommon libpng libpulse
 git config --global --add safe.directory '*'
 rustup default stable >/dev/null   # reims-vgpu's rust-toolchain.toml then picks its pinned nightly

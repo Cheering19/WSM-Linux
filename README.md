@@ -13,6 +13,7 @@ After a one-time automated setup (which downloads macOS directly from Apple on y
 
 ## Features
 
+- **Full macOS desktop** — Open **macOS Desktop** in WSML or from your Linux app launcher. Use F11 to toggle fullscreen.
 - **Rootless Wayland + Vulkan windows** — Each macOS application opens in its own `xdg_toplevel` Wayland window (with `xdg_popup` menus/sheets and premultiplied-alpha rounded corners), never trapping you inside a full macOS desktop window.
 - **Metal-to-Vulkan GPU acceleration** — Bundles `reims-vgpu` (`reims-graphics-pci` + `reims-vgpu-compile`) to expose Apple Metal APIs inside macOS backed directly by your host discrete Vulkan 1.3+ GPU (NVIDIA / AMD RADV).
 - **First-class Hyprland & Omarchy integration** — Dynamic Hyprland 0.56+ Lua window rules (`float` by default with rounded macOS chrome, or optional `Tile` mode that resizes macOS windows to match Hyprland splits), `xdg-toplevel-icon-v1` icons, XDG Desktop Portal file pickers, and automatic Omarchy theme accent synchronization.
@@ -31,7 +32,7 @@ After a one-time automated setup (which downloads macOS directly from Apple on y
 - **OS & Kernel:** x86_64 Linux with **kernel ≥ 7.2** (setup refuses older kernels: before 7.2 the kernel hands AMD GPUs the wrong guest memory pages). Tested on Arch Linux / Omarchy `7.2.15`, Hyprland `0.56+`.
 - **Virtualization:** AMD-V or Intel VT-x enabled in BIOS/UEFI, `/dev/kvm` and `/dev/udmabuf` accessible (`kvm` group).
 - **GPU:** Discrete or modern integrated **Vulkan 1.3+** GPU supporting `VK_KHR_wayland_surface` and `VK_KHR_external_memory_fd` (NVIDIA 555+ proprietary/open-kernel driver or Mesa RADV).
-- **Desktop & Runtime Libraries:** Wayland compositor (Hyprland, Sway, KDE Plasma, GNOME), PipeWire (`pipewire-pulse`), `gtk3`, `webkit2gtk-4.1`, `openssh` (`ssh`/`scp`), `7zip` or `libarchive` (`bsdtar`), `fuse2`/`fuse3`.
+- **Desktop & Runtime Libraries:** Wayland compositor (Hyprland, Sway, KDE Plasma, GNOME), PipeWire (`pipewire-pulse`), `gtk3`, `gtk-vnc`, `webkit2gtk-4.1`, `openssh` (`ssh`/`scp`), `7zip` or `libarchive` (`bsdtar`), `fuse2`/`fuse3`.
 - **Memory & Storage:** 16 GB RAM minimum (32+ GB recommended) and **~80 GB free SSD/NVMe space**. See [Resource Usage](#resource-usage) for measured numbers.
 
 #### Resource Usage
@@ -57,7 +58,7 @@ It returns a nonzero exit status if required KVM, kernel, udmabuf or hardware Vu
 
 ```bash
 sudo pacman -S --needed gtk3 webkit2gtk-4.1 wayland libxkbcommon vulkan-icd-loader \
-  libpulse pipewire-pulse wl-clipboard openssh libarchive 7zip fuse2
+  gtk-vnc libpulse pipewire-pulse wl-clipboard openssh libarchive 7zip fuse2
 sudo usermod -aG kvm "$USER"
 ```
 

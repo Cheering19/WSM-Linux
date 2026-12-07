@@ -406,6 +406,15 @@ function toast(msg, tone = "") {
 }
 
 // ---------- polling ----------
+$("open-desktop").addEventListener("click", async () => {
+  try {
+    const result = await api("/api/vm/desktop", { method: "POST" });
+    if (!result.ok) toast(result.error || "Couldn't open the macOS desktop.", "bad");
+  } catch {
+    toast("Couldn't reach WSML to open the macOS desktop.", "bad");
+  }
+});
+
 async function refreshApps() {
   try { state.apps = await api("/api/apps"); if (!Array.isArray(state.apps)) state.apps = []; } catch { state.apps = []; }
   renderApps();

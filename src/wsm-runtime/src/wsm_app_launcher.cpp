@@ -10,8 +10,10 @@
 //   wsmllaunch --pick-file          open native XDG portal file chooser and print path to stdout
 
 #include "wsm/paths.hpp"
+#include "wsm/desktop_view.hpp"
 
 #include <gtk/gtk.h>
+#include <vncdisplay.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -152,13 +154,13 @@ int json_int(const std::string& json, const std::string& key) {
     return k == std::string::npos ? 0 : std::atoi(json.c_str() + k + key.size() + 3);
 }
 
-bool init_gtk_once(int& argc, char**& argv) {
+bool init_gtk_once(int& argc, char**& argv, bool desktop = false) {
     static bool initialized = false;
     static bool ok = false;
     if (!initialized) {
         initialized = true;
-        g_set_prgname("wsml");
-        g_set_application_name("WSML");
+        g_set_prgname(desktop ? "wsml-desktop" : "wsml");
+        g_set_application_name(desktop ? "macOS Desktop" : "WSML");
         ok = gtk_init_check(&argc, &argv) == TRUE;
         if (ok) {
             if (GtkSettings* st = gtk_settings_get_default()) {
@@ -179,6 +181,90 @@ void error_box(int& argc, char**& argv, const std::string& msg) {
     } else {
         std::cerr << "[wsml] " << msg << "\n";
     }
+}
+
+void toggle_fullscreen(GtkWindow* window) {
+    auto* surface = gtk_widget_get_window(GTK_WIDGET(window));
+    if (surface && (gdk_window_get_state(surface) & GDK_WINDOW_STATE_FULLSCREEN)) {
+        gtk_window_unfullscreen(window);
+    } else {
+        gtk_window_fullscreen(window);
+    }
+}
+
+int show_mac_desktop(int& argc, char**& argv) {
+    if (!init_gtk_once(argc, argv, true)) return 1;
+    const auto root = wsm::core::resolve_wsm_root();
+    std::error_code ec;
+    fs::create_directories(fs::path(root) / "runtime/config", ec);
+    int lease = ::open(wsm::core::desktop_view_lock_path(root).c_str(),
+                       O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lease < 0) {
+        error_box(argc, argv, "Couldn't open the macOS desktop session.");
+        return 1;
+    }
+    if (::flock(lease, LOCK_EX | LOCK_NB) != 0) {
+        const bool busy = errno == EWOULDBLOCK;
+        ::close(lease);
+        error_box(argc, argv, busy ? "The macOS desktop is already open."
+                                   : "Couldn't start the macOS desktop session.");
+        return 1;
+    }
+    auto response = ensure_service() ? post("/api/vm/start", "") : std::string();
+    if (response.find("\"ok\":true") == std::string::npos) {
+        auto error = json_field(response, "error");
+        ::close(lease);
+        error_box(argc, argv, error.empty() ? "Couldn't start macOS. Open WSML to check setup." : error);
+        return 1;
+    }
+
+    auto* window = GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));
+    gtk_window_set_title(window, "macOS Desktop");
+    gtk_window_set_icon_name(window, "computer");
+    gtk_window_set_default_size(window, 1200, 760);
+
+    auto* header = GTK_HEADER_BAR(gtk_header_bar_new());
+    gtk_header_bar_set_title(header, "macOS Desktop");
+    gtk_header_bar_set_show_close_button(header, true);
+    auto* fullscreen = gtk_button_new_from_icon_name("view-fullscreen-symbolic", GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(fullscreen, "Toggle fullscreen (F11)");
+    gtk_header_bar_pack_end(header, fullscreen);
+    gtk_window_set_titlebar(window, GTK_WIDGET(header));
+    g_signal_connect_swapped(fullscreen, "clicked", G_CALLBACK(toggle_fullscreen), window);
+    g_signal_connect(window, "key-press-event", G_CALLBACK(+[](GtkWidget* widget, GdkEventKey* event, gpointer) -> gboolean {
+        if (event->keyval != GDK_KEY_F11) return FALSE;
+        toggle_fullscreen(GTK_WINDOW(widget));
+        return TRUE;
+    }), nullptr);
+    g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
+
+    auto* stack = GTK_STACK(gtk_stack_new());
+    auto* status = GTK_LABEL(gtk_label_new("Connecting to macOS…"));
+    gtk_stack_add_named(stack, GTK_WIDGET(status), "status");
+    auto* display = VNC_DISPLAY(vnc_display_new());
+    vnc_display_set_scaling(display, true);
+    vnc_display_set_keep_aspect_ratio(display, true);
+    vnc_display_set_force_size(display, false);
+    vnc_display_set_shared_flag(display, true);
+    gtk_stack_add_named(stack, GTK_WIDGET(display), "desktop");
+    g_signal_connect_object(display, "vnc-initialized", G_CALLBACK(+[](VncDisplay* vnc, gpointer data) {
+        gtk_stack_set_visible_child_name(GTK_STACK(data), "desktop");
+        gtk_widget_grab_focus(GTK_WIDGET(vnc));
+    }), stack, GConnectFlags(0));
+    g_signal_connect_object(display, "vnc-disconnected", G_CALLBACK(+[](VncDisplay* vnc, gpointer data) {
+        auto* stack = GTK_STACK(gtk_widget_get_parent(GTK_WIDGET(vnc)));
+        if (!stack || gtk_widget_in_destruction(GTK_WIDGET(stack))) return;
+        gtk_label_set_text(GTK_LABEL(data), "The macOS desktop disconnected. Close this window and reopen it in WSML.");
+        gtk_stack_set_visible_child_name(stack, "status");
+    }), status, GConnectFlags(0));
+    gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(stack));
+    gtk_widget_show_all(GTK_WIDGET(window));
+    if (!vnc_display_open_host(display, "127.0.0.1", "5915")) {
+        gtk_label_set_text(status, "Couldn't connect to the macOS desktop.");
+    }
+    gtk_main();
+    ::close(lease);
+    return 0;
 }
 
 int run_pick_file(int& argc, char**& argv) {
@@ -335,6 +421,9 @@ int main(int argc, char** argv) {
     std::string arg1 = argv[1];
     if (arg1 == "--pick-file") {
         return run_pick_file(argc, argv);
+    }
+    if (arg1 == "--desktop") {
+        return show_mac_desktop(argc, argv);
     }
     if (arg1 == "--background") {
         ensure_service();

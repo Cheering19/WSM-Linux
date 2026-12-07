@@ -294,6 +294,25 @@ bool register_linux_shell_associations(const std::string& launcher_exe_path, std
     idf.close();
     ::chmod(inst_desktop.c_str(), 0755);
 
+    fs::path desktop_file = apps_dir / "wsml-desktop.desktop";
+    std::ofstream desktop(desktop_file, std::ios::trunc);
+    if (!desktop) {
+        err = "Failed to write " + desktop_file.string();
+        return false;
+    }
+    const std::string desktop_bin = (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0)
+        ? appimage : launcher_exe_path;
+    desktop << "[Desktop Entry]\n"
+            << "Type=Application\n"
+            << "Name=macOS Desktop (WSML)\n"
+            << "Name[it]=Desktop macOS (WSML)\n"
+            << "Exec=\"" << desktop_bin << "\" --desktop\n"
+            << "Icon=computer\n"
+            << "Terminal=false\n"
+            << "Categories=System;Emulator;\n"
+            << "StartupWMClass=wsml-desktop\n";
+    desktop.close();
+
     fs::path mgr_desktop = apps_dir / "wsml.desktop";
     std::ofstream mdf(mgr_desktop, std::ios::trunc);
     if (mdf) {

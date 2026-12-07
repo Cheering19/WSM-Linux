@@ -4,6 +4,7 @@
 #include "wsm/guest_bridge.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/paths.hpp"
+#include "wsm/desktop_view.hpp"
 #include "wsm/protocol.hpp"
 #include "wsm/provisioner.hpp"
 #include "wsm/qmp_unix.hpp"
@@ -915,6 +916,7 @@ int main() {
             return state == wsm::runtime::RtState::Running && reached && streamer.window_count() == 0 &&
                    !installer.busy() && steady_ms() - streamer.last_activity_ms() > 3 * 60 * 1000 &&
                    !fs::exists(wsm_root + "/runtime/config/no-autopause") &&
+                   !wsm::core::desktop_view_active(wsm_root) &&
                    ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
         };
         while (g_running.load()) {
@@ -1395,6 +1397,15 @@ int main() {
             resp = http_response(200, "OK", body.str());
         } else if (method == "GET" && path == "/api/vm/log") {
             resp = http_response(200, "OK", "{\"log\":\"" + json_escape_str(vm.read_qemu_log_tail(100)) + "\"}");
+        } else if (method == "POST" && path == "/api/vm/desktop") {
+            std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
+            if (::access(launcher.c_str(), X_OK) != 0) {
+                resp = http_response(503, "Service Unavailable",
+                                     "{\"ok\":false,\"error\":\"The macOS desktop launcher is missing.\"}");
+            } else {
+                spawn_double_fork({launcher, "--desktop"});
+                resp = http_response(202, "Accepted", "{\"ok\":true}");
+            }
         } else if (method == "POST" && path == "/api/vm/start") {
             std::string start_err;
             uint64_t ms = 0;

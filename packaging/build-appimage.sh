@@ -178,7 +178,7 @@ case "${1:-}" in
         shift
         exec "$APPDIR/usr/bin/wsmllaunch" "$@"
         ;;
-    --install|--background|--pick-file|open)
+    --install|--background|--pick-file|--desktop|open)
         exec "$APPDIR/usr/bin/wsmllaunch" "$@"
         ;;
     --integrate)

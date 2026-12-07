@@ -172,6 +172,7 @@ private:
     std::map<uint32_t, std::shared_ptr<const Frame>> frames_by_win_;
 
     std::atomic<bool> vnc_live_{false};
+    std::atomic<bool> desktop_only_{false};
     std::atomic<int> vnc_sock_{-1};
     std::mutex fb_mu_;
     std::mutex vnc_write_mu_;

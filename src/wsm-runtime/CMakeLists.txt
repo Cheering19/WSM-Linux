@@ -1,5 +1,6 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+pkg_check_modules(GTK_VNC REQUIRED IMPORTED_TARGET gtk-vnc-2.0)
 pkg_check_modules(WEBKIT2GTK REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
 
 add_library(wsm-appman STATIC
@@ -51,5 +52,6 @@ add_executable(wsmllaunch src/wsm_app_launcher.cpp)
 target_link_libraries(wsmllaunch PRIVATE
     wsm-core
     PkgConfig::GTK3
+    PkgConfig::GTK_VNC
     Threads::Threads
 )

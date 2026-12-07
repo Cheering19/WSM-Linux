@@ -1,5 +1,6 @@
 #include "wsm/window_streamer.hpp"
 #include "wsm/paths.hpp"
+#include "wsm/desktop_view.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/captured_ppm.hpp"
 
@@ -869,6 +870,18 @@ void WindowStreamer::watch_loop() {
         p.in_w = -1;
 
         std::string acc, last_list;
+        int64_t next_desktop_check = 0;
+        auto publish_windows = [&] {
+            auto now = now_ms();
+            if (now >= next_desktop_check) {
+                bool full_desktop = core::desktop_view_active(root_);
+                if (!desktop_only_.exchange(full_desktop) && full_desktop) {
+                    apply_window_list(kDisconnected);
+                }
+                next_desktop_check = now + 500;
+            }
+            if (!desktop_only_.load()) apply_window_list(last_list);
+        };
         char buf[8192];
         while (running_.load()) {
             ssize_t n = ::read(p.out_r, buf, sizeof(buf));
@@ -911,9 +924,9 @@ void WindowStreamer::watch_loop() {
                     if (on_guest_clipboard_) on_guest_clipboard_(text);
                 } else if (line.rfind("W", 0) == 0) {
                     last_list = line.size() > 2 ? line.substr(2) : std::string();
-                    apply_window_list(last_list);
+                    publish_windows();
                 } else if (line == "K") {
-                    apply_window_list(last_list);
+                    publish_windows();
                 }
             }
         }
@@ -994,8 +1007,10 @@ void WindowStreamer::apply_window_list(const std::string& list) {
                    std::to_string(g.w) + "," + std::to_string(g.h) + ";";
         if (sig != stack_sig_ && list != kDisconnected) { stack_sig_ = sig; stack_changed_ms_.store(now_ms()); }
     }
-    // Linux desktop behaviour: closing an app's last window quits the app inside macOS after a short grace.
-    {
+    // A disconnected or temporarily hidden host surface is not a request to quit its app.
+    if (list == kDisconnected) {
+        pid_empty_since_.clear();
+    } else {
         std::map<uint32_t, int> now_count;
         for (auto& [wid, g] : seen) if (g.layer == 0) now_count[g.pid]++;
         int64_t t = now_ms();
@@ -1086,7 +1101,7 @@ bool WindowStreamer::lookup(uint64_t host_id, GuestWin& out) const {
 
 void WindowStreamer::vnc_loop() {
     while (running_.load()) {
-        if (!watching_.load()) { vnc_live_.store(false); sleep_ms(500); continue; }
+        if (!watching_.load() || desktop_only_.load()) { vnc_live_.store(false); sleep_ms(500); continue; }
         int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
         sockaddr_in a{};
         a.sin_family = AF_INET;
@@ -1142,7 +1157,7 @@ void WindowStreamer::vnc_loop() {
         ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
         while (ok && running_.load()) {
             uint8_t type = 0;
-            if (!watching_.load()) break;
+            if (!watching_.load() || desktop_only_.load()) break;
             if (!sock_read(s, &type, 1)) {
                 if ((errno == EAGAIN || errno == EWOULDBLOCK) && watching_.load()) continue;
                 break;

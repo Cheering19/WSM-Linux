@@ -320,6 +320,7 @@ UninstallPlan plan_uninstall(const UninstallEnv& env, const UninstallOptions& op
     const fs::path apps = data / "applications", icons = data / "icons" / "hicolor" / "256x256" / "apps";
     add(UninstallKind::DesktopFile, apps / "wsml.desktop", "WSML launcher entry");
     add(UninstallKind::DesktopFile, apps / "wsml-installer.desktop", "Opener for .dmg and .pkg files");
+    add(UninstallKind::DesktopFile, apps / "wsml-desktop.desktop", "macOS desktop launcher");
     add(UninstallKind::DesktopFile, icons / "wsml.png", "WSML icon");
     add(UninstallKind::DesktopFile, data / "mime" / "packages" / "wsml-macos.xml", "macOS file types (.dmg, .pkg)");
     for (const fs::path& dir : {apps, icons}) {

@@ -1,4 +1,4 @@
 fuse3
-gtk3 webkit2gtk-4.1 libsoup3 glib2 pango cairo harfbuzz gdk-pixbuf2 at-spi2-core libepoxy libx11
+gtk3 gtk-vnc webkit2gtk-4.1 libsoup3 glib2 pango cairo harfbuzz gdk-pixbuf2 at-spi2-core libepoxy libx11
 wayland libxkbcommon vulkan-icd-loader mesa libpulse libpipewire alsa-lib libpng libjpeg-turbo
 pixman gnutls libslirp dtc libusb libcacard spice libseccomp libbpf libelf libsasl lzo zstd zlib bzip2 ncurses curl keyutils pam systemd-libs
