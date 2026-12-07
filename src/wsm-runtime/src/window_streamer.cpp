@@ -3,6 +3,7 @@
 #include "wsm/desktop_view.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/captured_ppm.hpp"
+#include "wsm/shell_integration.hpp"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -123,7 +124,8 @@ function bid(pid) {
   if (bundles[pid] !== undefined) return bundles[pid];
   var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
   var b = (a && a.bundleIdentifier && !a.bundleIdentifier.isNil()) ? ObjC.unwrap(a.bundleIdentifier) : "";
-  bundles[pid] = b; return b;
+  if (b) bundles[pid] = b;
+  return b;
 }
 var last = "", n = 0;
 var pb = $.NSPasteboard.generalPasteboard, pbCount = pb.changeCount;
@@ -185,15 +187,6 @@ std::string shell_quote_single(const std::string& s) {
         else o += c;
     }
     return o + "'";
-}
-
-std::string sanitize_app_id_part(const std::string& s) {
-    std::string out;
-    for (char c : s) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') out.push_back(c);
-        else out.push_back('_');
-    }
-    return out;
 }
 
 struct Proc {
@@ -1041,19 +1034,22 @@ void WindowStreamer::apply_window_list(const std::string& list) {
         auto it = wins_.find(wid);
         if (it == wins_.end()) {
             wins_[wid] = s;
-            sync_host_window(wins_[wid]);
+            sync_host_window(wins_[wid], true);
         } else {
             GuestWin& g = it->second;
             bool moved = g.x != s.x || g.y != s.y || g.w != s.w || g.h != s.h;
             g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z;
-            if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); sync_host_window(g); }
+            const bool identified = !s.bundle.empty() && g.bundle != s.bundle;
+            if (identified) g.bundle = s.bundle;
+            if (moved) { g.last_hash = 0; g.changed_ms = now_ms(); }
+            if (moved || identified) sync_host_window(g, identified);
         }
     }
     if (was_empty && !wins_.empty()) windows_cv_.notify_one();
 }
 
 // Caller holds mu_.
-void WindowStreamer::sync_host_window(GuestWin& g) {
+void WindowStreamer::sync_host_window(GuestWin& g, bool set_identity) {
     auto off = pid_offset_.find(g.pid);
     if (off == pid_offset_.end()) {
         int ox = 0, oy = 0;
@@ -1069,24 +1065,11 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
     d.style_flags = (1u << 3) | (g.layer != 0 ? (1u << 6) : 0u);
     d.bounds = {g.x + off->second.first, g.y + off->second.second, g.w, g.h};
     d.visible = 1;
-    compositor_.create_or_update_window(d, g.owner);
-    if (!g.created) {
-        g.created = true;
-        std::string bundle = g.bundle;
-        std::string safe_id = sanitize_app_id_part(bundle);
-        std::string png = root_ + "/runtime/apps/icons/" + bundle + ".png";
-        if (!fs::exists(png)) {
-            png = core::xdg_data_home() + "/icons/hicolor/256x256/apps/wsml.app." + safe_id + ".png";
-        }
-        uint64_t id = d.window_id;
-        std::thread([this, id, safe_id, png] {
-            for (int i = 0; i < 20; ++i) {
-                sleep_ms(50);
-                if (compositor_.set_window_identity(id,
-                                                    safe_id.empty() ? "wsml.app" : ("wsml.app." + safe_id),
-                                                    fs::exists(png) ? png : "")) break;
-            }
-        }).detach();
+    if (set_identity && !g.bundle.empty()) {
+        compositor_.create_or_update_window(d, g.owner, mac_app_desktop_id(g.bundle),
+                                            mac_app_icon_path(root_, g.bundle));
+    } else {
+        compositor_.create_or_update_window(d, g.owner);
     }
 }
 

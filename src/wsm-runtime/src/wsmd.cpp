@@ -779,6 +779,18 @@ int main() {
     wsm::runtime::AppRegistry apps(wsm_root + "/runtime/config/apps.json");
     apps.load();
 
+    const bool register_shell = wsm::core::env_str("WSML_NO_SHELL_REGISTER").empty() &&
+                                wsm_root.rfind("/tmp/", 0) != 0;
+    if (register_shell || !wsm::core::env_str("WSML_DESKTOP_LAUNCHER").empty()) {
+        for (const auto& app : apps.list()) {
+            const auto icon = wsm::runtime::mac_app_icon_path(wsm_root, app.id);
+            std::string desktop_file;
+            wsm::runtime::create_app_start_menu_shortcut(app.name, app.id,
+                                                         icon.empty() ? app.icon_path : icon,
+                                                         desktop_file, true);
+        }
+    }
+
     wsm::runtime::GuestBridge guest_bridge(compositor, clipboard, audio);
     wsm::runtime::WindowStreamer streamer(compositor, wsm_root);
     std::mutex apps_mu;
@@ -847,7 +859,7 @@ int main() {
     }
 
     // Register XDG desktop & MIME associations (skipped for /tmp test roots)
-    if (wsm::core::env_str("WSML_NO_SHELL_REGISTER").empty() && wsm_root.rfind("/tmp/", 0) != 0) {
+    if (register_shell) {
         std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
         std::string assoc_err;
         wsm::runtime::register_linux_shell_associations(launcher, assoc_err);

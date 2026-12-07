@@ -67,7 +67,8 @@ public:
     std::string gpu_adapter_name() const;
 
     // Guest -> Host window lifecycle & frame submission
-    bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title);
+    bool create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title,
+                                 const std::string& app_id = {}, const std::string& icon_path = {});
     bool destroy_window(uint64_t window_id);
 
     // Supports full-frame or partial dirty-rect upload + Wayland surface buffer damage

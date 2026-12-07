@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <vector>
 
 namespace wsm::runtime {
@@ -58,13 +59,10 @@ bool extract_best_icns_png_bytes(const std::string& icns_path, std::vector<uint8
     return !best_png.empty();
 }
 
-std::string sanitize_desktop_id(const std::string& s) {
-    std::string out;
-    for (char c : s) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') out.push_back(c);
-        else out.push_back('_');
-    }
-    return out.empty() ? "mac_app" : out;
+constexpr std::string_view kMacAppIdPrefix = "wsml.app.";
+
+std::filesystem::path desktop_icons_dir(const std::string& data_home) {
+    return std::filesystem::path(data_home) / "icons" / "hicolor" / "256x256" / "apps";
 }
 
 std::string sanitize_desktop_val(const std::string& s) {
@@ -98,6 +96,10 @@ void run_quiet_bg(const std::vector<std::string>& args) {
 }
 
 std::string resolve_launcher_exec_prefix() {
+    std::string launcher = core::env_str("WSML_DESKTOP_LAUNCHER");
+    if (!launcher.empty() && ::access(launcher.c_str(), X_OK) == 0) {
+        return "\"" + launcher + "\" --launch";
+    }
     std::string appimage = core::env_str("APPIMAGE");
     if (!appimage.empty() && ::access(appimage.c_str(), X_OK) == 0) {
         return "\"" + appimage + "\" --launch";
@@ -107,6 +109,27 @@ std::string resolve_launcher_exec_prefix() {
 }
 
 } // namespace
+
+std::string mac_app_desktop_id(const std::string& bundle_id) {
+    if (bundle_id.empty()) return "wsml.app";
+    std::string app_id(kMacAppIdPrefix);
+    for (unsigned char c : bundle_id) {
+        app_id += std::isalnum(c) || c == '.' || c == '-' || c == '_' ? static_cast<char>(c) : '_';
+    }
+    return app_id;
+}
+
+std::string mac_app_icon_path(const std::string& runtime_root, const std::string& bundle_id) {
+    if (bundle_id.empty()) return {};
+    namespace fs = std::filesystem;
+    const std::string app_id = mac_app_desktop_id(bundle_id);
+    const fs::path png = fs::path(runtime_root) / "runtime" / "apps" / "icons" / (app_id.substr(kMacAppIdPrefix.size()) + ".png");
+    std::error_code ec;
+    if (fs::is_regular_file(png, ec)) return png.string();
+    const auto desktop_png = desktop_icons_dir(core::xdg_data_home()) / (app_id + ".png");
+    if (fs::is_regular_file(desktop_png, ec)) return desktop_png.string();
+    return {};
+}
 
 bool extract_icns_png(const std::string& icns_path, const std::string& png_out_path) {
     std::vector<uint8_t> best_png;
@@ -146,21 +169,27 @@ bool convert_icns_to_ico(const std::string& icns_path, const std::string& ico_ou
 bool create_app_start_menu_shortcut(const std::string& app_name,
                                     const std::string& bundle_id,
                                     const std::string& icon_path,
-                                    std::string& out_desktop_path) {
+                                    std::string& out_desktop_path,
+                                    bool only_if_missing) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    std::string safe_id = sanitize_desktop_id(bundle_id);
-    std::string wm_class = "wsml.app." + safe_id;
-
-    fs::path apps_dir = fs::path(core::xdg_data_home()) / "applications";
-    fs::path icons_dir = fs::path(core::xdg_data_home()) / "icons" / "hicolor" / "256x256" / "apps";
+    if (bundle_id.empty()) return false;
+    const std::string wm_class = mac_app_desktop_id(bundle_id);
+    const std::string data_home = core::xdg_data_home();
+    const fs::path apps_dir = fs::path(data_home) / "applications";
+    const fs::path icons_dir = desktop_icons_dir(data_home);
+    const fs::path desktop_file = apps_dir / (wm_class + ".desktop");
+    const fs::path dest_png = icons_dir / (wm_class + ".png");
+    if (only_if_missing && fs::is_regular_file(desktop_file, ec) &&
+        (icon_path.empty() || fs::is_regular_file(dest_png, ec))) {
+        out_desktop_path = desktop_file.string();
+        return true;
+    }
     fs::create_directories(apps_dir, ec);
     fs::create_directories(icons_dir, ec);
 
-    std::string installed_icon = wm_class;
-    fs::path dest_png = icons_dir / (wm_class + ".png");
-
-    if (!icon_path.empty() && fs::exists(icon_path, ec)) {
+    if (!icon_path.empty() && fs::is_regular_file(icon_path, ec) &&
+        !fs::equivalent(icon_path, dest_png, ec)) {
         std::ifstream f(icon_path, std::ios::binary);
         std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         const std::string png_sig("\x89PNG\r\n\x1a\n", 8);
@@ -168,15 +197,12 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
         if (p != std::string::npos) {
             std::ofstream pf(dest_png, std::ios::binary | std::ios::trunc);
             pf.write(bytes.data() + p, static_cast<std::streamsize>(bytes.size() - p));
-            installed_icon = dest_png.string();
         } else if (fs::path(icon_path).extension() == ".icns") {
-            if (extract_icns_png(icon_path, dest_png.string())) {
-                installed_icon = dest_png.string();
-            }
+            extract_icns_png(icon_path, dest_png.string());
         }
     }
+    const std::string installed_icon = fs::is_regular_file(dest_png, ec) ? dest_png.string() : wm_class;
 
-    fs::path desktop_file = apps_dir / (wm_class + ".desktop");
     std::ofstream df(desktop_file, std::ios::trunc);
     if (!df) return false;
 
@@ -193,6 +219,7 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
        << "StartupWMClass=" << wm_class << "\n"
        << "StartupNotify=false\n";
     df.close();
+    if (!df) return false;
     ::chmod(desktop_file.c_str(), 0755);
 
     out_desktop_path = desktop_file.string();
@@ -203,12 +230,14 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
 void remove_app_shortcuts(const std::string& app_name_or_bundle_id) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path apps_dir = fs::path(core::xdg_data_home()) / "applications";
-    fs::path icons_dir = fs::path(core::xdg_data_home()) / "icons" / "hicolor" / "256x256" / "apps";
+    if (app_name_or_bundle_id.empty()) return;
+    const std::string app_id = mac_app_desktop_id(app_name_or_bundle_id);
+    const std::string data_home = core::xdg_data_home();
+    const fs::path apps_dir = fs::path(data_home) / "applications";
+    const fs::path icons_dir = desktop_icons_dir(data_home);
 
-    std::string safe_id = sanitize_desktop_id(app_name_or_bundle_id);
-    fs::remove(apps_dir / ("wsml.app." + safe_id + ".desktop"), ec);
-    fs::remove(icons_dir / ("wsml.app." + safe_id + ".png"), ec);
+    fs::remove(apps_dir / (app_id + ".desktop"), ec);
+    fs::remove(icons_dir / (app_id + ".png"), ec);
 
     // Also scan by Name= in case caller passed display name (e.g. "Safari")
     if (fs::is_directory(apps_dir, ec)) {

@@ -1091,7 +1091,8 @@ struct RootlessCompositor::Impl {
         }
     }
 
-    void handle_create_or_update(const proto::WindowDescriptor& desc, const std::string& title) {
+    void handle_create_or_update(const proto::WindowDescriptor& desc, const std::string& title,
+                                 const std::string& app_id, const std::string& icon_path) {
         std::lock_guard<std::recursive_mutex> lk(mutex);
         auto it = windows.find(desc.window_id);
         int w = desc.bounds.width > 0 ? desc.bounds.width : 800;
@@ -1107,6 +1108,8 @@ struct RootlessCompositor::Impl {
             entry->visible = desc.visible != 0;
             entry->client_chrome = (desc.style_flags & (1u << 3)) != 0;
             entry->is_menu_popup = (desc.style_flags & (1u << 6)) != 0;
+            entry->app_id = app_id.empty() ? (entry->is_menu_popup ? "wsml.popup" : "wsml.app")
+                                           : normalize_app_id(app_id);
 
             if (headless_mode) {
                 entry->configured = true;
@@ -1165,8 +1168,8 @@ struct RootlessCompositor::Impl {
                 entry->xdg_top = xdg_surface_get_toplevel(entry->xdg_surf);
                 xdg_toplevel_add_listener(entry->xdg_top, &kToplevelListener, entry.get());
                 xdg_toplevel_set_title(entry->xdg_top, entry->title.c_str());
-                entry->app_id = entry->is_menu_popup ? "wsml.popup" : "wsml.app";
                 xdg_toplevel_set_app_id(entry->xdg_top, entry->app_id.c_str());
+                set_toplevel_icon(*entry, icon_path);
                 if (!tiling_mode && entry->client_chrome) {
                     xdg_toplevel_set_min_size(entry->xdg_top, w, h);
                     xdg_toplevel_set_max_size(entry->xdg_top, w, h);
@@ -1188,6 +1191,12 @@ struct RootlessCompositor::Impl {
             entry.visible = desc.visible != 0;
             bool size_changed = (entry.bounds.width != w || entry.bounds.height != h);
             entry.bounds = {desc.bounds.x, desc.bounds.y, w, h};
+            bool identity_changed = !app_id.empty() && entry.app_id != normalize_app_id(app_id);
+            if (identity_changed) {
+                entry.app_id = normalize_app_id(app_id);
+                if (entry.xdg_top) xdg_toplevel_set_app_id(entry.xdg_top, entry.app_id.c_str());
+                set_toplevel_icon(entry, icon_path);
+            }
             if (size_changed && !headless_mode) {
                 if (entry.xdg_top && !tiling_mode && entry.client_chrome) {
                     xdg_toplevel_set_min_size(entry.xdg_top, w, h);
@@ -1196,8 +1205,8 @@ struct RootlessCompositor::Impl {
                 if (entry.viewport) {
                     wp_viewport_set_destination(entry.viewport, w, h);
                 }
-                if (entry.wl_surf) wl_surface_commit(entry.wl_surf);
             }
+            if ((size_changed || identity_changed) && entry.wl_surf) wl_surface_commit(entry.wl_surf);
         }
     }
 
@@ -1213,17 +1222,7 @@ struct RootlessCompositor::Impl {
         if (display) wl_display_flush(display);
     }
 
-    void handle_set_identity(uint64_t wid, const std::string& app_id, const std::string& icon_path) {
-        std::lock_guard<std::recursive_mutex> lk(mutex);
-        auto it = windows.find(wid);
-        if (it == windows.end()) return;
-        auto& e = *it->second;
-        if (!app_id.empty()) {
-            e.app_id = normalize_app_id(app_id);
-            if (e.xdg_top) {
-                xdg_toplevel_set_app_id(e.xdg_top, e.app_id.c_str());
-            }
-        }
+    void set_toplevel_icon(WindowEntry& e, const std::string& icon_path) {
         if (!icon_path.empty() && !headless_mode && e.xdg_top && icon_mgr && shm) {
             uint32_t iw = 0, ih = 0;
             std::vector<uint8_t> argb;
@@ -1249,6 +1248,20 @@ struct RootlessCompositor::Impl {
                 }
             }
         }
+    }
+
+    void handle_set_identity(uint64_t wid, const std::string& app_id, const std::string& icon_path) {
+        std::lock_guard<std::recursive_mutex> lk(mutex);
+        auto it = windows.find(wid);
+        if (it == windows.end()) return;
+        auto& e = *it->second;
+        if (!app_id.empty()) {
+            e.app_id = normalize_app_id(app_id);
+            if (e.xdg_top) {
+                xdg_toplevel_set_app_id(e.xdg_top, e.app_id.c_str());
+            }
+        }
+        set_toplevel_icon(e, icon_path);
         if (e.wl_surf) {
             wl_surface_commit(e.wl_surf);
             wl_display_flush(display);
@@ -1371,7 +1384,7 @@ bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
             for (const auto& cmd : batch) {
                 switch (cmd.kind) {
                     case Impl::CmdKind::CreateOrUpdate:
-                        impl_->handle_create_or_update(cmd.desc, cmd.title);
+                        impl_->handle_create_or_update(cmd.desc, cmd.title, cmd.app_id, cmd.icon_path);
                         break;
                     case Impl::CmdKind::Destroy:
                         impl_->handle_destroy(cmd.window_id);
@@ -1468,7 +1481,8 @@ std::string RootlessCompositor::gpu_adapter_name() const {
     return impl_->adapter_name;
 }
 
-bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title) {
+bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title,
+                                                const std::string& app_id, const std::string& icon_path) {
     if (!impl_->running.load()) return false;
     {
         std::lock_guard<std::mutex> qlk(impl_->cmd_mutex);
@@ -1476,6 +1490,8 @@ bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& 
         c.kind = Impl::CmdKind::CreateOrUpdate;
         c.desc = desc;
         c.title = title;
+        c.app_id = app_id;
+        c.icon_path = icon_path;
         impl_->cmd_queue.push_back(std::move(c));
     }
     impl_->wake_pump();

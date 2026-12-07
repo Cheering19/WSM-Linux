@@ -28,7 +28,7 @@ flowchart TD
 | **Metal vGPU** | `reims-vgpu` (`VK_KHR_external_memory_win32`, `REIMS_VGPU_WINDOW=0`) | `reims-vgpu` (`VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `/dev/udmabuf`, `REIMS_VGPU_WINDOW=0`) |
 | **Rootless Windows** | Win32 `WS_POPUP` + Direct3D 11 + `IDCompositionTarget` | Wayland `xdg_toplevel` / `xdg_popup` + `VK_KHR_wayland_surface` (`VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR`) |
 | **HiDPI Scaling** | `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` | `wp_fractional_scale_v1` + `wp_viewporter` |
-| **Window Icons** | `.icns` → `.ico` (`WM_SETICON`) + AppUserModelID | `.icns` → `.png` + `xdg_toplevel_icon_v1` (`memfd` SHM) + `xdg_toplevel_set_app_id("wsml.app.<id>")` |
+| **Window Icons** | `.icns` → `.ico` (`WM_SETICON`) + AppUserModelID | `.icns` → `.png` + `xdg_toplevel_icon_v1` (`memfd` SHM) + `xdg_toplevel_set_app_id("wsml.app.<id>")` before the first surface commit |
 | **Input Mapping** | Win32 `VK_*` → QEMU QKeyCode (`VK_CONTROL` → `meta_l`) | Wayland `wl_keyboard` Linux evdev `KEY_*` → QKeyCode (`KEY_LEFTCTRL` → `meta_l`, `KEY_LEFTMETA` → `ctrl`) |
 | **Clipboard** | Win32 `AddClipboardFormatListener` | Wayland `ext_data_control_manager_v1` (with `wl-copy` / `wl-paste` fallback) ↔ macOS `NSPasteboard` / `pbcopy` |
 | **Audio** | WASAPI (`IMMDeviceEnumerator`) | QEMU `-audiodev pipewire` (`virtio-sound-pci`) + `libpulse-simple` float32 PipeWire bridge |
@@ -49,3 +49,6 @@ flowchart TD
    `WindowStreamer` crops each window from the hidden guest desktop (set to a known flat backdrop RGB `(18, 20, 22)`), masks overlapping foreign windows using settled clean-frame history, and un-blends corner pixels into premultiplied BGRA alpha so macOS rounded corners composite cleanly over any Hyprland wallpaper or tiled window.
 4. **Driver-Clean AppImage Layout:**
    `WSML-x86_64.AppImage` bundles all WSML binaries, `reims-ctl`, `reims-util`, custom QEMU (`qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-img`, `reims-vgpu-compile`), EDK2 UEFI firmwares, `ambrosia`, and QEMU's optional leaf `.so` libraries (`$APPDIR/usr/lib` appended *after* host library paths), while never bundling `glibc`, `libvulkan`, `libwayland`, `libGL`/`libEGL`, or PipeWire client libraries so host GPU and Wayland drivers always match the running kernel.
+
+5. **Application Identity in the Linux Dock**
+   A Mac app's Wayland ID matches the basename of its `.desktop` entry. Desktop shells can read the entry's PNG through XDG, and Wayland compositors can use the icon attached to the toplevel. Launchers for an isolated WSML runtime can keep `WSML_ROOT` private while using the session's `XDG_DATA_HOME`. Set `WSML_DESKTOP_LAUNCHER` to an executable that accepts `--launch <bundle-id>` when app shortcuts must start through that wrapper.

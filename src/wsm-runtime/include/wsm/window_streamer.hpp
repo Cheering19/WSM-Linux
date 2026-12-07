@@ -101,7 +101,6 @@ private:
         int min_x = 49, min_y = 26;         // macOS minimize ("yellow") button centre, client px
         int zoom_x = 72, zoom_y = 26;       // zoom ("green") button centre
         ScrollWheel scroll_wheel;
-        bool created = false;
         int missing = 0;
         int covered_rects = -1;
     };
@@ -111,7 +110,7 @@ private:
     void vnc_loop();
     void input_loop();
     void apply_window_list(const std::string& line);
-    void sync_host_window(GuestWin& g);
+    void sync_host_window(GuestWin& g, bool set_identity);
     bool lookup(uint64_t host_id, GuestWin& out) const;
     void queue_events(const std::string& events_json);
     void queue_abs(int gx, int gy);
