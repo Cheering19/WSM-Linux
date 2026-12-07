@@ -59,6 +59,7 @@ inline KvmCapabilities probe_whpx(bool verify_vm_lifecycle = true) {
     return probe_kvm(verify_vm_lifecycle);
 }
 GpuAdapterInfo probe_primary_gpu();
+std::vector<std::string> vulkan_readiness_issues(const GpuAdapterInfo& gpu);
 HostSystemReport probe_host_system(const std::string& wsm_root = wsm::core::resolve_wsm_root());
 std::vector<std::string> host_readiness_issues(const HostSystemReport& r);
 std::string host_report_to_json(const HostSystemReport& r);

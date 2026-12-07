@@ -370,12 +370,8 @@ HostSystemReport probe_host_system(const std::string& wsm_root) {
     return r;
 }
 
-std::vector<std::string> host_readiness_issues(const HostSystemReport& r) {
+std::vector<std::string> vulkan_readiness_issues(const GpuAdapterInfo& gpu) {
     std::vector<std::string> issues;
-    if (!r.kvm.partition_create_verified) issues.push_back("KVM VM and vCPU creation could not be verified.");
-    if (!r.kvm.kernel_supported) issues.push_back("WSML requires Linux kernel 7.2 or newer.");
-    if (!r.kvm.udmabuf_accessible) issues.push_back("WSML needs read/write access to /dev/udmabuf.");
-    const auto& gpu = r.primary_gpu;
     if (!gpu.vulkan_supported) {
         issues.push_back("No Vulkan device was found.");
     } else if (gpu.is_software) {
@@ -387,6 +383,16 @@ std::vector<std::string> host_readiness_issues(const HostSystemReport& r) {
         if (!gpu.ext_external_memory_fd) issues.push_back("The Vulkan device lacks VK_KHR_external_memory_fd.");
         if (!gpu.ext_wayland_surface) issues.push_back("The Vulkan driver lacks VK_KHR_wayland_surface.");
     }
+    return issues;
+}
+
+std::vector<std::string> host_readiness_issues(const HostSystemReport& r) {
+    std::vector<std::string> issues;
+    if (!r.kvm.partition_create_verified) issues.push_back("KVM VM and vCPU creation could not be verified.");
+    if (!r.kvm.kernel_supported) issues.push_back("WSML requires Linux kernel 7.2 or newer.");
+    if (!r.kvm.udmabuf_accessible) issues.push_back("WSML needs read/write access to /dev/udmabuf.");
+    auto vulkan = vulkan_readiness_issues(r.primary_gpu);
+    issues.insert(issues.end(), vulkan.begin(), vulkan.end());
     return issues;
 }
 

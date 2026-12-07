@@ -990,6 +990,12 @@ void Provisioner::run() {
         fail("reims-vgpu requires Linux kernel 7.2 or newer (detected " + kvm.kernel_release + ").");
         return;
     }
+    const auto gpu_issues = wsm::core::vulkan_readiness_issues(wsm::core::probe_primary_gpu());
+    if (!gpu_issues.empty()) {
+        for (const auto& issue : gpu_issues) log("Vulkan preflight failed: " + issue);
+        fail(gpu_issues.front());
+        return;
+    }
     if (!step_create_runtime()) return;
     const bool retry_install = detail::should_retry_staged_install(
         fs::exists(install_retry_marker()),
