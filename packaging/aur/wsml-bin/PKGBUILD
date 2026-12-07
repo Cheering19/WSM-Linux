@@ -52,7 +52,7 @@ DESKTOP
 Type=Application
 Name=macOS Desktop (WSML)
 Name[it]=Desktop macOS (WSML)
-Exec=wsml --desktop
+Exec=wsml --desktop --fullscreen
 Icon=computer
 Terminal=false
 Categories=System;Emulator;

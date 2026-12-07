@@ -192,7 +192,7 @@ void toggle_fullscreen(GtkWindow* window) {
     }
 }
 
-int show_mac_desktop(int& argc, char**& argv) {
+int show_mac_desktop(int& argc, char**& argv, bool fullscreen_on_open) {
     if (!init_gtk_once(argc, argv, true)) return 1;
     const auto root = wsm::core::resolve_wsm_root();
     std::error_code ec;
@@ -230,6 +230,13 @@ int show_mac_desktop(int& argc, char**& argv) {
     gtk_widget_set_tooltip_text(fullscreen, "Toggle fullscreen (F11)");
     gtk_header_bar_pack_end(header, fullscreen);
     gtk_window_set_titlebar(window, GTK_WIDGET(header));
+    g_signal_connect_object(window, "window-state-event",
+                            G_CALLBACK(+[](GtkWidget*, GdkEventWindowState* event, gpointer header) -> gboolean {
+        if (event->changed_mask & GDK_WINDOW_STATE_FULLSCREEN) {
+            gtk_widget_set_visible(GTK_WIDGET(header), !(event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN));
+        }
+        return FALSE;
+    }), header, GConnectFlags(0));
     g_signal_connect_swapped(fullscreen, "clicked", G_CALLBACK(toggle_fullscreen), window);
     g_signal_connect(window, "key-press-event", G_CALLBACK(+[](GtkWidget* widget, GdkEventKey* event, gpointer) -> gboolean {
         if (event->keyval != GDK_KEY_F11) return FALSE;
@@ -259,6 +266,7 @@ int show_mac_desktop(int& argc, char**& argv) {
     }), status, GConnectFlags(0));
     gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(stack));
     gtk_widget_show_all(GTK_WIDGET(window));
+    if (fullscreen_on_open) gtk_window_fullscreen(window);
     if (!vnc_display_open_host(display, "127.0.0.1", "5915")) {
         gtk_label_set_text(status, "Couldn't connect to the macOS desktop.");
     }
@@ -423,7 +431,7 @@ int main(int argc, char** argv) {
         return run_pick_file(argc, argv);
     }
     if (arg1 == "--desktop") {
-        return show_mac_desktop(argc, argv);
+        return show_mac_desktop(argc, argv, argc >= 3 && std::string(argv[2]) == "--fullscreen");
     }
     if (arg1 == "--background") {
         ensure_service();

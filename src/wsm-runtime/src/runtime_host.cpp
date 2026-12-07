@@ -180,6 +180,46 @@ RtStatus RuntimeHost::status() const {
     return s;
 }
 
+std::string RuntimeHost::display_resolution() const {
+    std::ifstream config(vm_dir_ + "/vm.toml");
+    std::string line;
+    bool in_display = false;
+    while (std::getline(config, line)) {
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos) continue;
+        if (line[first] == '[') {
+            in_display = line.compare(first, 9, "[display]") == 0;
+        } else if (in_display && line.compare(first, 10, "resolution") == 0) {
+            const auto open = line.find('"', first + 10);
+            if (open == std::string::npos) break;
+            const auto close = line.find('"', open + 1);
+            if (close != std::string::npos) return line.substr(open + 1, close - open - 1);
+            break;
+        }
+    }
+    return "1920x1080";
+}
+
+bool RuntimeHost::set_display_resolution(const std::string& resolution, std::string& err) {
+    // Whitelist the presets before passing the value to reims().
+    if (resolution != "1920x1080" && resolution != "1920x1200" &&
+        resolution != "2560x1600" && resolution != "2880x1800" && resolution != "3840x2160") {
+        err = "Choose one of the listed display resolutions.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (status().state != RtState::Off) {
+        err = "Shut down macOS before changing its display resolution.";
+        return false;
+    }
+    std::string output;
+    if (reims("set " + vm_ + " --resolution " + resolution, &output) != 0) {
+        err = output.empty() ? "Couldn't set the display resolution." : output;
+        return false;
+    }
+    return true;
+}
+
 bool RuntimeHost::pause(std::string& err) {
     std::lock_guard<std::mutex> l(mu_);
     std::string r;

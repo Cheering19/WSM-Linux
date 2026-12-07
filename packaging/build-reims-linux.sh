@@ -8,7 +8,7 @@ UPSTREAM="$ROOT/upstream"
 mkdir -p "$UPSTREAM" "$ROOT/runtime" "$ROOT/cache/cargo" "$ROOT/logs"
 
 # The reims-vgpu commit WSML is tested against. Override with REIMS_VGPU_REF=<commit> to try another.
-REIMS_VGPU_REF="${REIMS_VGPU_REF:-8a470a3874669f2a0e245f84462f22b402f65881}"
+REIMS_VGPU_REF="${REIMS_VGPU_REF:-abc5591f05303feed659d4236edfdef15c03aec7}"
 
 if [[ ! -d "$UPSTREAM/reims-vgpu/.git" ]]; then
     echo "[wsml-reims] Fetching steelbrain/reims-vgpu at $REIMS_VGPU_REF..."

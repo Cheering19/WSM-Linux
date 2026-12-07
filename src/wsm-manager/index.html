@@ -96,6 +96,20 @@
               <button role="radio" aria-checked="false" class="seg" disabled title="Not available yet">Light</button>
             </div>
           </div>
+          <div class="row">
+            <div>
+              <label class="row-title" for="desktop-resolution">macOS display resolution</label>
+              <div class="row-sub" id="desktop-resolution-note">Shut down macOS to change its display resolution.</div>
+            </div>
+            <select class="btn" id="desktop-resolution" aria-describedby="desktop-resolution-note" disabled>
+              <option value="1920x1080">1920 × 1080 (16:9)</option>
+              <option value="1920x1200">1920 × 1200 (16:10)</option>
+              <option value="2560x1600">2560 × 1600 (16:10)</option>
+              <option value="2880x1800">2880 × 1800 (16:10)</option>
+              <option value="3840x2160">3840 × 2160 (16:9)</option>
+              <option value="" disabled hidden>Custom</option>
+            </select>
+          </div>
           <div class="row" id="storage-row" hidden>
             <div>
               <div class="row-title">Storage</div>

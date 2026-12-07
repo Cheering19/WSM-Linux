@@ -1389,6 +1389,7 @@ int main() {
                  << ",\"qemu_log_tail\":\"" << json_escape_str(vm.read_qemu_log_tail(25)) << "\""
                  << ",\"vcpus\":" << rsz.first
                  << ",\"ram_mb\":" << rsz.second
+                 << ",\"display_resolution\":\"" << json_escape_str(runtime.display_resolution()) << "\""
                  << ",\"headless\":" << (vm_cfg.headless ? "true" : "false")
                  << ",\"reims_vgpu\":" << (vm_cfg.enable_reims_vgpu ? "true" : "false")
                  << ",\"compositor_gpu\":\"" << json_escape_str(compositor.gpu_adapter_name())
@@ -1397,13 +1398,27 @@ int main() {
             resp = http_response(200, "OK", body.str());
         } else if (method == "GET" && path == "/api/vm/log") {
             resp = http_response(200, "OK", "{\"log\":\"" + json_escape_str(vm.read_qemu_log_tail(100)) + "\"}");
+        } else if (method == "POST" && path == "/api/vm/resolution") {
+            std::string err;
+            std::unique_lock lifecycle_lock(runtime_lifecycle_mu, std::try_to_lock);
+            if (!lifecycle_lock.owns_lock()) {
+                err = "Wait for the current macOS runtime operation to finish.";
+            } else if (provisioner.busy() || installer.busy()) {
+                err = "Finish the installation before changing the display resolution.";
+            } else if (runtime.set_display_resolution(extract_http_body(req), err)) {
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            }
+            if (!err.empty()) {
+                resp = http_response(400, "Bad Request",
+                                     "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
+            }
         } else if (method == "POST" && path == "/api/vm/desktop") {
             std::string launcher = wsm::core::resolve_internal_bin("wsmllaunch");
             if (::access(launcher.c_str(), X_OK) != 0) {
                 resp = http_response(503, "Service Unavailable",
                                      "{\"ok\":false,\"error\":\"The macOS desktop launcher is missing.\"}");
             } else {
-                spawn_double_fork({launcher, "--desktop"});
+                spawn_double_fork({launcher, "--desktop", "--fullscreen"});
                 resp = http_response(202, "Accepted", "{\"ok\":true}");
             }
         } else if (method == "POST" && path == "/api/vm/start") {

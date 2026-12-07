@@ -21,6 +21,8 @@ public:
     RtStatus status() const;
     bool ensure_running(std::string& err, uint64_t* took_ms = nullptr);
     bool pause(std::string& err);
+    std::string display_resolution() const;
+    bool set_display_resolution(const std::string& resolution, std::string& err);
     bool resume(std::string& err);
     bool shutdown(std::string& err, uint32_t expected_pid = 0);
     // Stops QEMU without waiting on the guest (used before deleting the runtime): reims-ctl stop

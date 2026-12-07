@@ -50,6 +50,13 @@ function renderStatus() {
   $("rt-toggle").disabled = stopping || state.runtime === "shutdown_failed";
   const canShutdown = awake || state.runtime === "paused" || state.runtime === "shutdown_failed";
   $("rt-stop").disabled = stopping || !canShutdown || !!state.setup?.running || !!state.install?.running;
+  const resolution = $("desktop-resolution");
+  resolution.disabled = state.runtime !== "stopped" || !!state.setup?.running || !!state.resolutionSaving;
+  const resolutionNote = $("desktop-resolution-note");
+  const hint = state.runtime === "stopped"
+    ? "Choose an aspect ratio that matches your monitor for fullscreen."
+    : "Shut down macOS to change its display resolution.";
+  if (resolutionNote.textContent !== hint) resolutionNote.textContent = hint;
   const stopNote = state.shutdownError || "Closes Mac apps and releases the runtime’s memory.";
   if ($("rt-stop-note").textContent !== stopNote) $("rt-stop-note").textContent = stopNote;
 }
@@ -415,6 +422,21 @@ $("open-desktop").addEventListener("click", async () => {
   }
 });
 
+$("desktop-resolution").addEventListener("change", async (event) => {
+  const resolution = event.target.value;
+  state.resolutionSaving = true;
+  renderStatus();
+  try {
+    const result = await api("/api/vm/resolution", { method: "POST", body: resolution });
+    if (!result.ok) toast(result.error || "Couldn't set the display resolution.", "bad");
+  } catch {
+    toast("Couldn't reach WSML to set the display resolution.", "bad");
+  } finally {
+    state.resolutionSaving = false;
+    await refreshRuntime();
+  }
+});
+
 async function refreshApps() {
   try { state.apps = await api("/api/apps"); if (!Array.isArray(state.apps)) state.apps = []; } catch { state.apps = []; }
   renderApps();
@@ -426,6 +448,12 @@ async function refreshRuntime() {
     state.runtime = setup && setup.vm_exists === false ? "not_installed" : vm.state;
     state.setup = setup;
     state.shutdownError = vm.shutdown_error || "";
+    if (!state.resolutionSaving) {
+      const select = $("desktop-resolution");
+      select.value = [...select.options].some((option) => option.value === vm.display_resolution)
+        ? vm.display_resolution
+        : "";
+    }
     previous = state.running;
     state.running = new Set(Array.isArray(wins) ? wins.map((w) => w.title) : []);
     if (vm.ram_mb) {

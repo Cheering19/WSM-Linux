@@ -13,7 +13,7 @@ After a one-time automated setup (which downloads macOS directly from Apple on y
 
 ## Features
 
-- **Full macOS desktop** — Open **macOS Desktop** in WSML or from your Linux app launcher. Use F11 to toggle fullscreen.
+- **Full macOS desktop** — Open **macOS Desktop** in WSML or from your Linux app launcher. The desktop opens fullscreen. Use F11 to switch to a window. Under Runtime Settings, choose a resolution matching your monitor while macOS is shut down.
 - **Rootless Wayland + Vulkan windows** — Each macOS application opens in its own `xdg_toplevel` Wayland window (with `xdg_popup` menus/sheets and premultiplied-alpha rounded corners), never trapping you inside a full macOS desktop window.
 - **Metal-to-Vulkan GPU acceleration** — Bundles `reims-vgpu` (`reims-graphics-pci` + `reims-vgpu-compile`) to expose Apple Metal APIs inside macOS backed directly by your host discrete Vulkan 1.3+ GPU (NVIDIA / AMD RADV).
 - **First-class Hyprland & Omarchy integration** — Dynamic Hyprland 0.56+ Lua window rules (`float` by default with rounded macOS chrome, or optional `Tile` mode that resizes macOS windows to match Hyprland splits), `xdg-toplevel-icon-v1` icons, XDG Desktop Portal file pickers, and automatic Omarchy theme accent synchronization.

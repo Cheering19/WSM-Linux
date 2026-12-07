@@ -306,7 +306,7 @@ bool register_linux_shell_associations(const std::string& launcher_exe_path, std
             << "Type=Application\n"
             << "Name=macOS Desktop (WSML)\n"
             << "Name[it]=Desktop macOS (WSML)\n"
-            << "Exec=\"" << desktop_bin << "\" --desktop\n"
+            << "Exec=\"" << desktop_bin << "\" --desktop --fullscreen\n"
             << "Icon=computer\n"
             << "Terminal=false\n"
             << "Categories=System;Emulator;\n"
